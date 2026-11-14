@@ -20,30 +20,9 @@ class Softmax(Module):
         return self.output
     
     def backward(self, dz: NDArray) -> NDArray:
-        # powered by gpt-4o
-        dx = np.zeros_like(dz)
-        
-        # Move the axis of interest to be the last axis
-        transposed_axes = list(range(dz.ndim))
-        transposed_axes[self.dim], transposed_axes[-1] = transposed_axes[-1], transposed_axes[self.dim]
-        transposed_dout = np.transpose(dz, transposed_axes)
-        transposed_softmax = np.transpose(self.output, transposed_axes)
-        transposed_dx = np.transpose(dx, transposed_axes)
-        
-        # Get the shape of the transposed arrays
-        shape = transposed_dout.shape
-        batch_size = shape[:-1]
-        
-        # Compute the gradient for the softmax
-        for idx in np.ndindex(batch_size):
-            s = transposed_softmax[idx].reshape(-1, 1)
-            jacobian = np.diagflat(s) - np.dot(s, s.T)
-            transposed_dx[idx] = np.dot(jacobian, transposed_dout[idx])
-        
-        # Transpose back to the original axes
-        dx = np.transpose(transposed_dx, transposed_axes)
-        
-        return dx
+        # Jacobian-vector product: dx_i = s_i * (dz_i - sum_j s_j * dz_j)
+        s = self.output
+        return s * (dz - np.sum(s * dz, axis=self.dim, keepdims=True))
     
     def extra_repr(self) -> str:
         return f'dim={self.dim}'
