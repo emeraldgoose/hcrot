@@ -1,6 +1,7 @@
+import math
 from typing_extensions import *
 
-import numpy as np
+from hcrot.backend import np
 from numpy.typing import NDArray
 
 from .layer import Linear, Identity, Dropout, Embedding
@@ -13,13 +14,12 @@ from hcrot import utils
 
 
 def sinusoidal_embedding(timesteps, embedding_dim, downscale_freq_shift: float = 1, max_period: int = 10000):
-    import math
     half_dim = embedding_dim // 2
     exponent = -math.log(max_period) * np.arange(start=0, stop=half_dim, dtype=np.float32)
     exponent = exponent / (half_dim - downscale_freq_shift)
 
     emb = np.exp(exponent)
-    emb = timesteps[:, np.newaxis].astype(np.float32) * emb[np.newaxis, :]
+    emb = timesteps[:, np.newaxis] * emb[np.newaxis, :]
 
     return np.concatenate([np.sin(emb), np.cos(emb)], axis=-1)
 
@@ -78,7 +78,7 @@ class ResidualBlock(Module):
         x = self.nonlinearity1(x)
         
         temb = self.time_emb_proj(temb)
-        x += temb[:, :, np.newaxis, np.newaxis]
+        x = x + temb[:, :, np.newaxis, np.newaxis]
 
         x = self.conv2(x)
         x = self.norm2(x)
@@ -100,7 +100,7 @@ class ResidualBlock(Module):
         dtemb = np.sum(dz_, axis=(2,3))
 
         dtemb, dw_time_emb_linear, db_time_emb_linear = self.time_emb_proj.backward(dtemb)
-        dw['time_emb_proj.1.weight'], db['time_emb_proj.1.bias'] = dw_time_emb_linear, db_time_emb_linear
+        dw['time_emb_proj.weight'], db['time_emb_proj.bias'] = dw_time_emb_linear, db_time_emb_linear
 
         dz_ = self.nonlinearity1.backward(dz_)
         
@@ -218,7 +218,7 @@ class Attention(Module):
             hidden_states = np.swapaxes(hidden_states, -1, -2) # (batch_size, channel, height * width)
             hidden_states = hidden_states.reshape(batch_size, channel, height, width) # (batch_size, channel, height, width)
 
-        hidden_states /= self.rescale_output_factor
+        hidden_states = hidden_states / self.rescale_output_factor
 
         return hidden_states
 
@@ -228,7 +228,7 @@ class Attention(Module):
         input_dim = dz.ndim
         head_dim = self.inner_dim // self.heads
         
-        dz /= self.rescale_output_factor
+        dz = dz / self.rescale_output_factor
         
         if input_dim == 4:
             dz = dz.reshape(batch_size, channel, height * width) # (batch_size, channel, height * width)
@@ -366,9 +366,10 @@ class UNetModel(Module):
             Linear(self.time_embed_dim, self.time_embed_dim)
         )
 
-        self.class_embedding = Embedding(
-            num_embeddings=num_class_embeds, embedding_dim=self.time_embed_dim
-        )
+        if num_class_embeds is not None:
+            self.class_embedding = Embedding(
+                num_embeddings=num_class_embeds, embedding_dim=self.time_embed_dim
+            )
 
         self.conv_in = Conv2d(
             in_channel=in_channels,
@@ -436,6 +437,7 @@ class UNetModel(Module):
         temb = sinusoidal_embedding(timesteps, self.block_out_channels[0], self.freq_shift)
         temb = self.time_embedding(temb)
 
+        emb = temb
         if class_embeds is not None:
             emb = temb + class_embeds
 
@@ -494,6 +496,9 @@ class UNetModel(Module):
     
     def backward(self, dz: NDArray) -> Tuple[NDArray, NDArray, Dict[str, NDArray], Dict[str, NDArray]]:
         dx, dw, db = np.zeros_like(dz), {}, {}
+        # ``self._parameters`` only holds this module's *direct* parameters; the
+        # blocks' parameters live in child modules, so use the recursive names.
+        param_keys = set(dict(self.named_parameters()).keys())
 
         # post-process
         dz, dw_conv_out, db_conv_out = self.conv_out.backward(dz)
@@ -513,13 +518,13 @@ class UNetModel(Module):
             if isinstance(upsample, Upsample):
                 dz_sample, dw_upsample, db_upsample = upsample.backward(dz_sample)
                 for k, v in dw_upsample.items():
-                    param = f'up_blocks.{i}.2.{k}'
-                    if param in self.parameters.keys():
+                    param = f'up_blocks.{i}.3.{k}'
+                    if param in param_keys:
                         dw[param] = v
                 
                 for k, v in db_upsample.items():
-                    param = f'up_blocks.{i}.2.{k}'
-                    if param in self.parameters.keys():
+                    param = f'up_blocks.{i}.3.{k}'
+                    if param in param_keys:
                         db[param] = v
             else:
                 dz_sample = upsample.backward(dz_sample)
@@ -528,12 +533,12 @@ class UNetModel(Module):
             demb = demb_upblock3 if demb is None else demb + demb_upblock3
             for k, v in dw_block3.items():
                 param = f'up_blocks.{i}.2.{k}'
-                if param in self.parameters.keys():
+                if param in param_keys:
                     dw[param] = v
 
             for k, v in db_block3.items():
                 param = f'up_blocks.{i}.2.{k}'
-                if param in self.parameters.keys():
+                if param in param_keys:
                     db[param] = v
 
             _channel = self.res_samples_channels.pop()
@@ -544,12 +549,12 @@ class UNetModel(Module):
             demb += demb_upblock2
             for k, v in dw_block2.items():
                 param = f'up_blocks.{i}.1.{k}'
-                if param in self.parameters.keys():
+                if param in param_keys:
                     dw[param] = v
 
             for k, v in db_block2.items():
                 param = f'up_blocks.{i}.1.{k}'
-                if param in self.parameters.keys():
+                if param in param_keys:
                     db[param] = v
 
             _channel = self.res_samples_channels.pop()
@@ -560,12 +565,12 @@ class UNetModel(Module):
             demb += demb_upblock1
             for k, v in dw_block1.items():
                 param = f'up_blocks.{i}.0.{k}'
-                if param in self.parameters.keys():
+                if param in param_keys:
                     dw[param] = v
 
             for k, v in db_block1.items():
                 param = f'up_blocks.{i}.0.{k}'
-                if param in self.parameters.keys():
+                if param in param_keys:
                     db[param] = v
 
             _channel = self.res_samples_channels.pop()
@@ -577,35 +582,35 @@ class UNetModel(Module):
         demb += demb_mid_block2
         for k, v in dw_mid_block2.items():
             param = f'mid_block2.{k}'
-            if param in self.parameters.keys():
+            if param in param_keys:
                 dw[param] = v
 
         for k, v in db_mid_block2.items():
             param = f'mid_block2.{k}'
-            if param in self.parameters.keys():
+            if param in param_keys:
                 db[param] = v
 
         dz_sample, dw_mid_attn, db_mid_attn = self.mid_attn.backward(dz_sample)
         for k, v in dw_mid_attn.items():
             param = f'mid_attn.{k}'
-            if param in self.parameters.keys():
+            if param in param_keys:
                 dw[param] = v
         
         for k, v in db_mid_attn.items():
             param = f'mid_attn.{k}'
-            if param in self.parameters.keys():
+            if param in param_keys:
                 db[param] = v
         
         dz_sample, demb_mid_block1, dw_mid_block1, db_mid_block1 = self.mid_block1.backward(dz_sample)
         demb += demb_mid_block1
         for k, v in dw_mid_block1.items():
             param = f'mid_block1.{k}'
-            if param in self.parameters.keys():
+            if param in param_keys:
                 dw[param] = v
 
         for k, v in db_mid_block1.items():
             param = f'mid_block1.{k}'
-            if param in self.parameters.keys():
+            if param in param_keys:
                 db[param] = v
 
         # down
@@ -623,12 +628,12 @@ class UNetModel(Module):
             demb += demb_downblock2
             for k, v in dw_block2.items():
                 param = f'down_blocks.{i}.1.{k}'
-                if param in self.parameters.keys():
+                if param in param_keys:
                     dw[param] = v
 
             for k, v in db_block2.items():
                 param = f'down_blocks.{i}.1.{k}'
-                if param in self.parameters.keys():
+                if param in param_keys:
                     db[param] = v
 
             dres_sample = up_block_dres_samples.pop()
@@ -636,15 +641,17 @@ class UNetModel(Module):
             demb += demb_downblock1
             for k, v in dw_block1.items():
                 param = f'down_blocks.{i}.0.{k}'
-                if param in self.parameters.keys():
+                if param in param_keys:
                     dw[param] = v
 
             for k, v in db_block1.items():
                 param = f'down_blocks.{i}.0.{k}'
-                if param in self.parameters.keys():
+                if param in param_keys:
                     db[param] = v
 
-        # pre-process
+        # pre-process: the first skip connection (conv_in's output) is still
+        # pending; add its gradient before back-propagating through conv_in.
+        dz_sample = dz_sample + up_block_dres_samples.pop()
         dx, dw_conv_in, db_conv_in = self.conv_in.backward(dz_sample)
         dw['conv_in.weight'] = dw_conv_in
         db['conv_in.bias'] = db_conv_in
@@ -665,4 +672,7 @@ class UNetModel(Module):
         dw['time_embedding.0.weight'] = dw_temb1
         db['time_embedding.0.bias'] = db_temb1
 
+        missing = param_keys - set(dw) - set(db)
+        if missing:
+            raise RuntimeError(f"UNetModel.backward produced no gradient for: {sorted(missing)[:5]} ...")
         return dx, demb, dw, db

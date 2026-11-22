@@ -1,6 +1,7 @@
+import math
 from typing import Optional, Tuple
 
-import numpy as np
+from hcrot.backend import np
 from numpy.typing import NDArray
 
 from .module import Module, Parameter
@@ -16,9 +17,9 @@ class Linear(Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        sqrt_k = np.sqrt(1 / self.in_features)
-        setattr(self, 'weight', Parameter(np.random.uniform(-sqrt_k, sqrt_k, self.weight.shape)))
-        setattr(self, 'bias', Parameter(np.random.uniform(-sqrt_k, sqrt_k, self.bias.shape)))
+        sqrt_k = math.sqrt(1 / self.in_features)
+        setattr(self, 'weight', Parameter(np.random.uniform(-sqrt_k, sqrt_k, tuple(self.weight.shape))))
+        setattr(self, 'bias', Parameter(np.random.uniform(-sqrt_k, sqrt_k, tuple(self.bias.shape))))
 
     def forward(self, x: NDArray) -> NDArray:
         self.X = x
@@ -29,7 +30,7 @@ class Linear(Module):
         dw = np.matmul(self.X.swapaxes(-1,-2), dz)
         if dw.ndim == 3:
             dw = np.sum(dw, axis=0)
-        db = np.sum(dz, axis=tuple(np.arange(len(dz.shape))[:-1]))
+        db = np.sum(dz, axis=tuple(range(dz.ndim - 1)))
         dx = np.matmul(dz, self.weight.swapaxes(-1,-2))
         return dx, dw, db
 
@@ -56,7 +57,7 @@ class Flatten(Module):
             return x
         
         shape = list(x.shape)
-        new_size = shape[:self.start_dim] + [np.prod(shape[self.start_dim:self.end_dim+1])] + shape[self.end_dim+1:]
+        new_size = shape[:self.start_dim] + [math.prod(shape[self.start_dim:self.end_dim+1])] + shape[self.end_dim+1:]
         return np.reshape(x, new_size)
 
     def backward(self, dz: NDArray) -> NDArray:
@@ -76,17 +77,21 @@ class Embedding(Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        self.weight = Parameter(np.random.normal(0, 1, (self.num_embeddings, self.embedding_dim)))
+        weight = np.random.normal(0, 1, (self.num_embeddings, self.embedding_dim))
         if self.padding_idx is not None:
-            self.weight[self.padding_idx].fill(0)
+            weight[self.padding_idx] = 0  # (MLX arrays have no .fill)
+        self.weight = Parameter(weight)
 
     def forward(self, x: NDArray) -> NDArray:
         self.x = x
         return self.weight[x]
 
     def backward(self, dz: NDArray) -> NDArray:
+        # Scatter-add so repeated indices accumulate (``dw[idx] = dz`` would
+        # keep only the last duplicate).  ``np.add.at`` is in-place on NumPy and
+        # returns the updated array on MLX, so always use the return value.
         dw = np.zeros((self.num_embeddings, self.embedding_dim))
-        dw[self.x] = dz
+        dw = np.add.at(dw, self.x, dz)
         return None, dw
 
     def extra_repr(self) -> str:
@@ -112,10 +117,12 @@ class Dropout(Module):
         if not self.training:
             return x
 
-        self.mask = np.random.binomial(1, self.scale_factor, x.shape)
+        self.mask = np.random.binomial(1, self.scale_factor, tuple(x.shape))
         return x * self.mask / self.scale_factor
 
     def backward(self, dz: NDArray) -> NDArray:
+        if not self.training:
+            return dz
         return dz * self.mask / self.scale_factor
 
     def extra_repr(self) -> str:

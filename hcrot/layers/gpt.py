@@ -2,8 +2,8 @@ import copy
 from typing import *
 from typing_extensions import *
 
-import numpy as np
 from numpy.typing import NDArray
+from hcrot.backend import np
 
 from .layer import Linear, Embedding
 from .norm import LayerNorm
@@ -74,7 +74,7 @@ class GPTBlock(Module):
         bsz, seq, dim = x.shape
         norm_x = self.ln1(x)
 
-        mask = np.triu(np.ones(seq), k=1)
+        mask = np.triu(np.ones((seq, seq), dtype=np.bool_), k=1)
         attn_output = self.attn(norm_x, norm_x, norm_x, attn_mask=mask) # self-attention
         x = x + attn_output
         x = x + self.ff(self.ln2(x))

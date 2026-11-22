@@ -1,102 +1,74 @@
 from typing import *
 
 from numpy.typing import NDArray
-import numpy as np
+from hcrot.backend import np
 
 from .module import Module
 
-class MaxPool2d(Module):
+def _pair(value):
+    return (value, value) if isinstance(value, int) else tuple(value)
+
+def _windows(x, kernel_size, stride, hout, wout):
+    """Yield the strided view of every kernel offset, in row-major order."""
+    kh, kw = kernel_size
+    sh, sw = stride
+    for i in range(kh):
+        for j in range(kw):
+            yield i, j, x[:, :, i:i + sh * (hout - 1) + 1:sh, j:j + sw * (wout - 1) + 1:sw]
+
+class _Pool2d(Module):
     def __init__(self, kernel_size: Union[int, tuple], stride: Union[int, tuple] = None) -> None:
         super().__init__()
-        self.gradient = []
         self.input_shape = None
-        
-        self.kernel_size = kernel_size
-        if isinstance(kernel_size, int):
-            self.kernel_size = (kernel_size, kernel_size)
-        
-        self.stride = stride
-        if self.stride == None:
-            self.stride = self.kernel_size
-        elif isinstance(stride, int):
-            self.stride = (stride, stride)
+        self.kernel_size = _pair(kernel_size)
+        self.stride = self.kernel_size if stride is None else _pair(stride)
 
+    def _out_size(self, shape):
+        _, _, hin, win = shape
+        hout = (hin - self.kernel_size[0]) // self.stride[0] + 1
+        wout = (win - self.kernel_size[1]) // self.stride[1] + 1
+        return hout, wout
+
+    def extra_repr(self) -> str:
+        return 'kernel_size={}, stride={}'.format(self.kernel_size, self.stride)
+
+class MaxPool2d(_Pool2d):
     def forward(self, x: NDArray) -> NDArray:
-        self.input_shape = x.shape
-        batch, channel, hin, win = self.input_shape
-        hout = np.floor((hin - (self.kernel_size[0]-1) - 1) / self.stride[0] + 1).astype(int)
-        wout = np.floor((win - (self.kernel_size[1]-1) - 1) / self.stride[1] + 1).astype(int)
-        ret = np.zeros((batch, channel, hout, wout))
-        
-        for b in range(batch):
-            for c in range(channel):
-                for h in range(hout):
-                    for w in range(wout):
-                        start_h, start_w = h * self.stride[0], w * self.stride[1]
-                        end_h, end_w = start_h + self.kernel_size[0], start_w + self.kernel_size[1]
-                        mat = x[b,c,start_h:end_h,start_w:end_w]
-                        ret[b,c,h,w] = mat.max()
-                        x_, y_ = np.where(mat==ret[b,c,h,w])
-                        self.gradient.append((b,c,x_[0]+start_h,y_[0]+start_w))
-
-        return ret
+        # Vectorised over (batch, channel, out_h, out_w); only the kh*kw kernel
+        # offsets are looped.  Ties go to the first element in row-major order.
+        self.input_shape = tuple(x.shape)
+        hout, wout = self._out_size(self.input_shape)
+        stacked = np.stack([w for _, _, w in _windows(x, self.kernel_size, self.stride, hout, wout)], axis=0)
+        self.argmax = np.argmax(stacked, axis=0)
+        return np.max(stacked, axis=0)
     
     def backward(self, dz: NDArray) -> NDArray:
+        hout, wout = dz.shape[2:]
+        kh, kw = self.kernel_size
+        sh, sw = self.stride
         dx = np.zeros(self.input_shape)
-        for (b,c,h,w),d_ in zip(self.gradient, dz.reshape(-1)):
-            dx[b,c,h,w] += d_
+        k = 0
+        for i in range(kh):
+            for j in range(kw):
+                contrib = dz * (self.argmax == k)
+                dx[:, :, i:i + sh * (hout - 1) + 1:sh, j:j + sw * (wout - 1) + 1:sw] += contrib
+                k += 1
         return dx
 
-    def extra_repr(self) -> str:
-        return 'kernel_size={}, stride={}'.format(self.kernel_size, self.stride)
-
-class AvgPool2d(Module):
-    def __init__(self, kernel_size: Union[int, tuple], stride: Union[int, tuple] = None) -> None:
-        super().__init__()
-        self.input_shape = None
-        
-        self.kernel_size = kernel_size
-        if isinstance(kernel_size, int):
-            self.kernel_size = (kernel_size, kernel_size)
-        
-        self.stride = stride
-        if self.stride == None:
-            self.stride = self.kernel_size
-        elif isinstance(stride, int):
-            self.stride = (stride, stride)
-
+class AvgPool2d(_Pool2d):
     def forward(self, x: NDArray) -> NDArray:
-        self.input_shape = x.shape
-        batch, channel, hin, win = self.input_shape
-        hout = np.floor((hin - (self.kernel_size[0]-1) - 1) / self.stride[0] + 1).astype(int)
-        wout = np.floor((win - (self.kernel_size[1]-1) - 1) / self.stride[1] + 1).astype(int)
-        ret = np.zeros((batch, channel, hout, wout))
-        
-        for b in range(batch):
-            for c in range(channel):
-                for h in range(hout):
-                    for w in range(wout):
-                        start_h, start_w = h * self.stride[0], w * self.stride[1]
-                        end_h, end_w = start_h + self.kernel_size[0], start_w + self.kernel_size[1]
-                        mat = x[b,c,start_h:end_h,start_w:end_w]
-                        ret[b,c,h,w] = mat.mean()
-
-        return ret
+        self.input_shape = tuple(x.shape)
+        hout, wout = self._out_size(self.input_shape)
+        stacked = np.stack([w for _, _, w in _windows(x, self.kernel_size, self.stride, hout, wout)], axis=0)
+        return np.mean(stacked, axis=0)
 
     def backward(self, dz: NDArray) -> NDArray:
+        hout, wout = dz.shape[2:]
+        kh, kw = self.kernel_size
+        sh, sw = self.stride
         dx = np.zeros(self.input_shape)
-        B, C, H, W = self.input_shape
-        for b in range(B):
-            for c in range(C):
-                for h in range(H-self.kernel_size[0]+1):
-                    for w in range(W-self.kernel_size[1]+1):
-                        start_h, start_w = h * self.stride[0], w * self.stride[1]
-                        end_h, end_w = start_h + self.kernel_size[0], start_w + self.kernel_size[1]
-                        if end_h > H or end_w > W:
-                            continue
-                        dx[b,c,start_h:end_h,start_w:end_w] += dz[b,c,h,w]/np.product(self.kernel_size)
-
+        contrib = dz / (kh * kw)
+        for i in range(kh):
+            for j in range(kw):
+                dx[:, :, i:i + sh * (hout - 1) + 1:sh, j:j + sw * (wout - 1) + 1:sw] += contrib
         return dx
-
-    def extra_repr(self) -> str:
-        return 'kernel_size={}, stride={}'.format(self.kernel_size, self.stride)

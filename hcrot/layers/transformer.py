@@ -2,8 +2,8 @@ import copy
 from typing import *
 from typing_extensions import *
 
-import numpy as np
 from numpy.typing import NDArray
+from hcrot.backend import np
 
 from .layer import Linear, Dropout
 from .norm import LayerNorm

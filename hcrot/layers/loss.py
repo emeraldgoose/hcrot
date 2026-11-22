@@ -1,74 +1,91 @@
 from numpy.typing import NDArray
+from hcrot.backend import (
+    np, asarray, array_kind, get_backend, use_backend,
+    is_integer_dtype, is_float_dtype,
+)
 
 from hcrot.utils import *
 
+# Losses are not Modules and hold no parameters.  They compute on the backend
+# of the arrays they are given (NumPy in -> NumPy math, MLX in -> MLX math), so
+# user code that stays in NumPy never pays for host<->device conversion, and
+# the gradient returned by ``backward`` has the same array type as the input.
+
 class MSELoss:
-    def __call__(self, y_pred: NDArray, y_true: NDArray) -> NDArray:
+    def __call__(self, y_pred: NDArray, y_true: NDArray):
         return self.forward(y_pred, y_true)
 
-    def forward(self, y_pred: NDArray, y_true: Union[NDArray[np.int_], NDArray[np.float64]]) -> NDArray:
-        self.y_pred = y_pred
-        self.y_true = y_true
-        self.B = y_pred.shape[0]
+    def forward(self, y_pred: NDArray, y_true: NDArray) -> NDArray:
+        self._backend = array_kind(y_pred, y_true) or get_backend()
+        with use_backend(self._backend):
+            self.y_pred = asarray(y_pred)
+            self.y_true = asarray(y_true)
+            self.B = self.y_pred.shape[0]
 
-        if y_true.dtype == np.int_:
-            self.enc = one_hot_encoding(y_pred, y_true)
-            squared_errors = np.power(y_pred - self.enc, 2)
-            return squared_errors.mean()
-        elif y_true.dtype == np.float_:
-            squared_errors = np.power(y_pred - y_true, 2)
-            return squared_errors.mean()
-        else:
-            raise TypeError()
+            if is_integer_dtype(self.y_true.dtype):
+                self.enc = one_hot_encoding(self.y_pred, self.y_true)
+                squared_errors = np.power(self.y_pred - self.enc, 2)
+                return squared_errors.mean()
+            elif is_float_dtype(self.y_true.dtype):
+                squared_errors = np.power(self.y_pred - self.y_true, 2)
+                return squared_errors.mean()
+            else:
+                raise TypeError(f"Not supported type: y_pred({self.y_pred.dtype}), y_true({self.y_true.dtype})")
 
     def backward(self) -> NDArray:
-        if self.y_true.dtype == np.int_:
-            return 2 * (self.y_pred - self.enc) / self.y_pred.size
-        elif self.y_true.dtype == np.float_:
-            return 2 * (self.y_pred - self.y_true) / self.y_pred.size
-        else:
-            raise TypeError()
+        with use_backend(self._backend):
+            if is_integer_dtype(self.y_true.dtype):
+                return 2 * (self.y_pred - self.enc) / self.y_pred.size
+            elif is_float_dtype(self.y_true.dtype):
+                return 2 * (self.y_pred - self.y_true) / self.y_pred.size
+            else:
+                raise TypeError()
 
 class CrossEntropyLoss:
     def __init__(self, ignore_index: int = -100, reduction: str = "mean"):
         if reduction != "mean":
             raise NotImplementedError("Only reduction='mean' is supported")
-
         self.ignore_index = ignore_index
         self.reduction = reduction
 
-    def __call__(self, input: NDArray, target: NDArray) -> NDArray:
-        if target.dtype not in (np.int32, np.int64):
-            raise ValueError("expected scalar type Long")
-
+    def __call__(self, input: NDArray, target: NDArray):
         return self.forward(input, target)
 
     def forward(self, input: NDArray, target: NDArray) -> NDArray:
-        if input.ndim == 3:
-            B, T, V = input.shape
-            logits = input.reshape(B * T, V)
-            target = target.reshape(B * T)
-        else:
-            logits = input
-            V = logits.shape[1]
+        self._backend = array_kind(input, target) or get_backend()
+        with use_backend(self._backend):
+            input = asarray(input)
+            target = asarray(target)
 
-        self.mask = target != self.ignore_index
-        self.valid_count = np.sum(self.mask)
+            if input.ndim == 3:
+                batch, steps, vocab = input.shape
+                logits = input.reshape(batch * steps, vocab)
+                target = target.reshape(batch * steps)
+            else:
+                logits = input
+                vocab = logits.shape[1]
 
-        logits = logits - np.max(logits, axis=1, keepdims=True)
-        self.probs = np.exp(logits)
-        self.probs /= np.sum(self.probs, axis=1, keepdims=True)
+            self.mask = target != self.ignore_index
+            self.valid_count = np.sum(self.mask)
+            # Avoid indexing with ignore_index (often -100).
+            safe_target = np.where(self.mask, target, 0)
 
-        log_probs = -np.log(self.probs[np.arange(len(target)), target])
-        loss = log_probs[self.mask].sum() / self.valid_count
+            shifted = logits - np.max(logits, axis=1, keepdims=True)
+            exp_logits = np.exp(shifted)
+            self.probs = exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
+            self.one_hot = np.eye(vocab, dtype=np.float32)[safe_target]
+            selected = np.sum(self.probs * self.one_hot, axis=1)
+            per_token_loss = -np.log(selected)
+            loss = np.sum(per_token_loss * self.mask) / np.maximum(self.valid_count, 1)
 
-        self.target = target
-        return loss
+            self.target = target
+            self.safe_target = safe_target
+            self.vocab_size = vocab
+            return loss
 
     def backward(self) -> NDArray:
-        dlogits = self.probs.copy()
-        dlogits[np.arange(len(self.target)), self.target] -= 1
-        dlogits /= self.valid_count
-
-        dlogits[~self.mask] = 0
-        return dlogits
+        # Functional one-hot construction avoids MLX's unsupported in-place
+        # indexed updates (dlogits[row, target] -= 1).
+        with use_backend(self._backend):
+            grad = (self.probs - self.one_hot) * self.mask[:, None]
+            return grad / np.maximum(self.valid_count, 1)

@@ -2,6 +2,7 @@ from numpy.typing import NDArray
 from typing import Tuple, Mapping
 from hcrot.utils import *
 from hcrot.layers import *
+from hcrot.backend import asarray, use_backend, eval as backend_eval
 
 def build_param_map(module, prefix=""):
     param_map = {}
@@ -18,6 +19,18 @@ class Optimizer:
         self.lr_rate = lr_rate
 
     def update(self, dz: NDArray) -> None:
+        # Gradients are computed on (and parameters live on) the model's
+        # compute backend; ``dz`` may be a NumPy array coming from user code.
+        with use_backend(self.model.backend):
+            self._update(dz)
+
+    def _update(self, dz: NDArray) -> None:
+        # Optimizer state may have been initialized before backend selection.
+        for state_name in ("m", "v"):
+            state = getattr(self, state_name, None)
+            if isinstance(state, dict):
+                setattr(self, state_name, {key: asarray(value) for key, value in state.items()})
+        dz = asarray(dz)
         param_map = build_param_map(self.model)
 
         for id_, module in reversed(self.model.computational_graph):
@@ -100,12 +113,22 @@ class Optimizer:
 
             else:
                 dz = module.backward(dz)
+
+        # MLX is lazy; materialize updated parameters and optimizer moments
+        # once per training step rather than letting graphs grow across epochs.
+        values = list(self.model.parameters())
+        for state_name in ("m", "v"):
+            state = getattr(self, state_name, None)
+            if isinstance(state, dict):
+                values.extend(state.values())
+        backend_eval(*values)
     
     def weight_update(self, id: int, weight: NDArray, grad: NDArray, lr_rate: float) -> NDArray:
         updated_weight = weight - (lr_rate * grad)
         return Parameter(updated_weight)
     
     def _initialize(self) -> Mapping[str, NDArray]:
+        # zeros_like dispatches on the parameter's own array type.
         weights = {key : np.zeros_like(param) for key, param in self.model.named_parameters()}
         return weights
 
@@ -147,8 +170,6 @@ class Adam(Optimizer):
         self.v[id] = self.betas[1] * self.v[id] + (1 - self.betas[1]) * (grad ** 2)
         m_hat = self.m[id] / (1 - self._pow(self.betas[0], self.t))
         v_hat = self.v[id] / (1 - self._pow(self.betas[1], self.t))
-        m_hat = m_hat.astype(np.float32)
-        v_hat = v_hat.astype(np.float32)
         updated_weight = weight - lr_rate * m_hat / (np.sqrt(v_hat) + self.eps)
         return Parameter(updated_weight)
 
@@ -190,8 +211,6 @@ class AdamW(Optimizer):
         self.v[id] = self.betas[1] * self.v[id] + (1 - self.betas[1]) * (grad ** 2)
         m_hat = self.m[id] / (1 - self._pow(self.betas[0], self.t))
         v_hat = self.v[id] / (1 - self._pow(self.betas[1], self.t))
-        m_hat = m_hat.astype(np.float32)
-        v_hat = v_hat.astype(np.float32)
         updated_weight = weight - lr_rate * m_hat / (np.sqrt(v_hat) + self.eps)
         return Parameter(updated_weight)
 

@@ -1,3 +1,4 @@
+import math
 from typing import *
 from typing_extensions import *
 
@@ -41,9 +42,9 @@ class LayerNorm(Module):
         dims = tuple(range(-len(self.normalized_shape), 0))
         normalized = (input - input.mean(axis=dims, keepdims=True)) / np.sqrt(input.var(dims, keepdims=True) + self.eps)
         if self.elementwise_affine:
-            normalized *= self.weight
+            normalized = normalized * self.weight
             if self.bias is not None:
-                normalized += self.bias
+                normalized = normalized + self.bias
         return normalized        
         
     def backward(self, dz: NDArray) -> Tuple[NDArray, Optional[NDArray], Optional[NDArray]]:
@@ -114,20 +115,19 @@ class GroupNorm(Module):
 
         self.mean = np.mean(reshaped_x, axis=self.dims, keepdims=True)
         self.variance = np.var(reshaped_x, axis=self.dims, keepdims=True)
-        self.normalized = (reshaped_x - self.mean) / np.sqrt(self.variance + self.eps)
+        self.normalized = (reshaped_x - self.mean) / np.sqrt(self.variance + self.eps)  # x_hat (before affine)
         
+        out = self.normalized
         if self.affine:
-            self.normalized *= self.weight
-            self.normalized += self.bias
-        normalized = np.reshape(self.normalized, x.shape)
-        return normalized
+            out = out * self.weight + self.bias
+        return np.reshape(out, x.shape)
 
     def backward(self, dz: NDArray) -> Tuple[NDArray, Optional[NDArray], Optional[NDArray]]:
-        dx, dw, db = np.zeros_like(self.input.shape), None, None
+        dx, dw, db = None, None, None
 
         dz = np.reshape(dz, (self.batch_size, self.num_groups, self.num_channels // self.num_groups, -1))
 
-        E = np.prod(dz.shape[2:]) # number of elements per group
+        E = math.prod(dz.shape[2:]) # number of elements per group
         x = self.input.reshape(self.batch_size, self.num_groups, self.num_channels // self.num_groups, -1)
 
         mean = self.mean

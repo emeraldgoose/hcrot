@@ -3,7 +3,9 @@ from collections import OrderedDict
 from typing import *
 from typing_extensions import *
 
-import numpy as np
+from hcrot.backend import (
+    np, asarray, to_numpy, get_backend, use_backend, array_kind, convert_tree,
+)
 from numpy.typing import NDArray
 
 T = TypeVar("T", bound="Module")
@@ -13,24 +15,65 @@ def _forward_unimplemented(self, *input: Any) -> None:
         f'Module [{type(self).__name__}] is missing the required "forward" function'
     )
 
-class Parameter(np.ndarray):
-    def __new__(cls, data: np.ndarray):
-        obj = np.asarray(data).view(cls)
-        return obj
-    
-    def __array_wrap__(self, out_arr, context=None):
-        return np.asarray(out_arr)
+_PARAMETER_OBJECTS = {}
+
+
+class _ParameterMeta(type):
+    def __instancecheck__(cls, instance):
+        # Parameters are backend-native arrays, not ndarray subclasses. Track
+        # factory-created tensors so ordinary activation/cache arrays are not
+        # accidentally registered as trainable parameters.
+        tracked = _PARAMETER_OBJECTS.get(id(instance))
+        return tracked is not None and tracked is instance
+
+
+class Parameter(metaclass=_ParameterMeta):
+    """Factory for trainable backend-native arrays.
+
+    ``Parameter(data)`` remains the public construction API, but returns a
+    NumPy ndarray or MLX array (according to the active compute backend)
+    rather than wrapping either in a custom type.
+    """
+    def __new__(cls, data):
+        value = asarray(data)
+        _PARAMETER_OBJECTS[id(value)] = value
+        return value
+
+def _to_backend(value):
+    """Convert arrays (possibly nested) to the active compute backend."""
+    if isinstance(value, (list, tuple)):
+        converted = [_to_backend(item) for item in value]
+        return type(value)(converted)
+    if isinstance(value, dict):
+        return {key: _to_backend(item) for key, item in value.items()}
+    if hasattr(value, "shape") and not isinstance(value, Module):
+        return asarray(value)
+    return value
+
 
 class Module:
+    # Fallbacks; a root module gets its own ``computational_graph`` list on
+    # every top-level call so several models can be trained side by side.
     computational_graph: List["Module"] = []
     _forward_depth: int = 0
-    
+    _active_graph: Optional[list] = None
+
     def __init__(self) -> None:
         self._modules: Dict[str, Module] = {}
         self._parameters: Dict[str, Parameter] = {}
+        self._backend: Optional[str] = None  # None -> follow the default backend
         self.training = True
 
     def __setattr__(self, name: str, value: Any) -> None:
+        # Replacing an existing parameter with a raw array is treated as a
+        # parameter update (some legacy layers do this during initialization).
+        old_value = self.__dict__.get(name)
+        if old_value is not None and isinstance(old_value, Parameter):
+            if not isinstance(value, Parameter) and hasattr(value, "shape"):
+                value = Parameter(value)
+            _PARAMETER_OBJECTS.pop(id(old_value), None)
+            self._parameters.pop(name, None)
+
         if isinstance(value, Module):
             self._modules[name] = value
         elif isinstance(value, Parameter):
@@ -51,13 +94,7 @@ class Module:
     def get_submodule(self, target: str) -> T:
         target = target.split('.')
 
-        if isinstance(self, Sequential):
-            module = self[int(target[0])]
-            if len(target) > 0:
-                return module.get_submodule('.'.join(target[1:]))
-            return self[int(target[0])]
-        
-        if isinstance(self, ModuleList):
+        if isinstance(self, (Sequential, ModuleList)):
             module: T = self[int(target[0])]
             target = target[1:]
             if len(target) > 0:
@@ -85,18 +122,73 @@ class Module:
 
     forward: Callable[..., Any] = _forward_unimplemented
 
-    def __call__(self, *args, **kwargs):
-        if Module._forward_depth == 0:
-            Module.computational_graph.clear()
+    @property
+    def backend(self) -> str:
+        """Compute backend this module runs on."""
+        return self._backend or get_backend()
+
+    def _sync_parameters_to_backend(self) -> None:
+        """Move registered parameters recursively to the active compute backend."""
+        for name, value in list(self._parameters.items()):
+            converted = asarray(value)
+            if converted is not value:
+                _PARAMETER_OBJECTS.pop(id(value), None)
+                converted = Parameter(converted)
+                self._parameters[name] = converted
+                super().__setattr__(name, converted)
+        for child in self._modules.values():
+            child._sync_parameters_to_backend()
+
+    def _set_backend(self, name: Optional[str]) -> None:
+        self._backend = name
+        for child in self._modules.values():
+            child._set_backend(name)
+
+    def to_backend(self, name: Optional[str] = None):
+        """Pin this module (and its children) to compute backend ``name``.
+
+        Unlike ``hcrot.backend.set_backend`` this does not touch the global
+        default, so modules on different backends can coexist.
+        """
+        name = name or get_backend()
+        with use_backend(name):  # validates the name
+            self._set_backend(name)
+            self._sync_parameters_to_backend()
+        return self
+
+    def _call_nested(self, args, kwargs):
+        args = tuple(_to_backend(value) for value in args)
+        kwargs = {key: _to_backend(value) for key, value in kwargs.items()}
 
         Module._forward_depth += 1
+        if Module._forward_depth == 2 and Module._active_graph is not None:
+            Module._active_graph.append((id(self), self))
+        try:
+            return self.forward(*args, **kwargs)
+        finally:
+            Module._forward_depth -= 1
 
-        if self._forward_depth == 2:
-            Module.computational_graph.append((id(self), self))
+    def __call__(self, *args, **kwargs):
+        if Module._forward_depth > 0:
+            return self._call_nested(args, kwargs)
 
-        out = self.forward(*args, **kwargs)
+        # Top-level call: the module boundary.  Inputs are converted to the
+        # module's compute backend and the output is converted back to the
+        # kind of array the caller passed in (NumPy in -> NumPy out).
+        backend = self.backend
+        kind = array_kind(args, kwargs)
+        with use_backend(backend):
+            self._sync_parameters_to_backend()
+            graph: list = []
+            self.computational_graph = graph
+            Module._active_graph = graph
+            try:
+                out = self._call_nested(args, kwargs)
+            finally:
+                Module._active_graph = None
 
-        Module._forward_depth -= 1
+        if kind is not None and kind != backend:
+            out = convert_tree(out, kind)
         return out
 
     def train(self):
@@ -110,22 +202,26 @@ class Module:
             module.eval()
 
     def state_dict(self) -> Dict[str, NDArray]:
-        return {name: param.copy() for name, param in self.named_parameters()}
+        return {name: (to_numpy(param)).copy() for name, param in self.named_parameters()}
 
     def load_state_dict(self, state_dict: Dict[str, NDArray]) -> None:
         named_params = dict(self.named_parameters())
 
-        for name, value in state_dict.items():
-            if name not in named_params:
-                raise KeyError(f'Missing key in state_dict: {name}')
-            
-            target_param = named_params[name]
-            if target_param.shape != value.shape:
-                raise RuntimeError(f'Size mismatch : expected {target_param.shape} but found {value.shape}')
-            
-            module_name, param_name = name.rsplit('.', 1)
-            module = self.get_submodule(module_name)
-            module.__setattr__(param_name, Parameter(value))
+        with use_backend(self.backend):
+            for name, value in state_dict.items():
+                if name not in named_params:
+                    raise KeyError(f'Missing key in state_dict: {name}')
+                
+                target_param = named_params[name]
+                if tuple(target_param.shape) != tuple(value.shape):
+                    raise RuntimeError(f'Size mismatch : expected {target_param.shape} but found {value.shape}')
+                
+                if '.' in name:
+                    module_name, param_name = name.rsplit('.', 1)
+                    module = self.get_submodule(module_name)
+                else:
+                    module, param_name = self, name
+                module.__setattr__(param_name, Parameter(value))
 
     def add_module(self, name: str, module: T) -> None:
         self._modules[name] = module

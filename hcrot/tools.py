@@ -1,4 +1,4 @@
-import numpy as np
+from hcrot.backend import np
 
 def finite_difference_grad_check(model, input_sample, timesteps, epsilon=1e-5, atol=1e-4, rtol=1e-2):
     # Step 1: Forward pass

@@ -1,8 +1,9 @@
+import math
 from typing import *
 from typing_extensions import *
 
 from numpy.typing import NDArray
-import numpy as np
+from hcrot.backend import np
 
 from .module import Module, Parameter
 from hcrot.utils import *
@@ -15,7 +16,7 @@ class Softmax(Module):
     def forward(self, x: NDArray) -> NDArray:
         eps = 1e-8
         e_x = np.exp(x - np.max(x, axis=self.dim, keepdims=True))
-        e_x = np.nan_to_num(e_x, 0.) + eps
+        e_x = np.nan_to_num(e_x, nan=0.) + eps
         self.output = e_x / np.sum(e_x, axis=self.dim, keepdims=True)
         return self.output
     
@@ -56,11 +57,11 @@ class GELU(Module):
     
     def forward(self, x: NDArray) -> NDArray:
         self.x = x
-        return x * 0.5 * (1 + np.tanh(np.sqrt(2 / np.pi) * (x + 0.044715 * x**3)))
+        return x * 0.5 * (1 + np.tanh(math.sqrt(2 / math.pi) * (x + 0.044715 * x**3)))
     
     def backward(self, dz: NDArray) -> NDArray:
-        tanh_y = np.tanh(np.sqrt(2 / np.pi) * (self.x + 0.044715 * self.x**3))
-        dy_dx = np.sqrt(2 / np.pi) * (1 + 3 * 0.044715 * self.x**2)
+        tanh_y = np.tanh(math.sqrt(2 / math.pi) * (self.x + 0.044715 * self.x**3))
+        dy_dx = math.sqrt(2 / math.pi) * (1 + 3 * 0.044715 * self.x**2)
         dx = 0.5 * (1 + tanh_y) + 0.5 * self.x * (1 - tanh_y**2) * dy_dx
         return dz * dx
     
@@ -114,8 +115,8 @@ class MultiHeadAttention(Module):
         setattr(self, 'q_proj_weight', Parameter(xavier_uniform_(self.q_proj_weight)))
         setattr(self, 'k_proj_weight', Parameter(xavier_uniform_(self.k_proj_weight)))
         setattr(self, 'v_proj_weight', Parameter(xavier_uniform_(self.v_proj_weight)))
-        sqrt_k = np.sqrt(1 / self.embed_dim)
-        setattr(self, 'out_proj_weight', Parameter(np.random.uniform(-sqrt_k, sqrt_k, self.out_proj_weight.shape)))
+        sqrt_k = math.sqrt(1 / self.embed_dim)
+        setattr(self, 'out_proj_weight', Parameter(np.random.uniform(-sqrt_k, sqrt_k, tuple(self.out_proj_weight.shape))))
 
     def forward(
             self, 
@@ -182,9 +183,9 @@ class MultiHeadAttention(Module):
         d_attn_output = d_attn_output.reshape(self.attn_output_transposed.shape).transpose(1,2,0,3)
         dQ, dK, dV = self.scaled_dot_product_attention_backward(d_attn_output)
         
-        dQ = dQ.reshape(np.prod(dQ.shape[:2]), *dQ.shape[2:]).swapaxes(0,1) # (tgt_len, bsz * num_heads, head_dim)
-        dK = dK.reshape(np.prod(dK.shape[:2]), *dK.shape[2:]).swapaxes(0,1) # (src_len, bsz * num_heads, head_dim)
-        dV = dV.reshape(np.prod(dV.shape[:2]), *dV.shape[2:]).swapaxes(0,1) # (src_len, bsz * num_heads, head_dim)
+        dQ = dQ.reshape(math.prod(dQ.shape[:2]), *dQ.shape[2:]).swapaxes(0,1) # (tgt_len, bsz * num_heads, head_dim)
+        dK = dK.reshape(math.prod(dK.shape[:2]), *dK.shape[2:]).swapaxes(0,1) # (src_len, bsz * num_heads, head_dim)
+        dV = dV.reshape(math.prod(dV.shape[:2]), *dV.shape[2:]).swapaxes(0,1) # (src_len, bsz * num_heads, head_dim)
         
         dQ = dQ.reshape(-1, bsz, self.embed_dim) # (tgt_len, bsz, embed_dim)
         dK = dK.reshape(-1, bsz, self.embed_dim) # (src_len, bsz, embed_dim)
@@ -208,7 +209,7 @@ class MultiHeadAttention(Module):
         
         return (dx_q, dx_k, dx_v), dw, db
     
-    def scaled_dot_product_attention(self, query: NDArray, key: NDArray, value: NDArray, attn_mask: NDArray[np.bool_] = None) -> NDArray:
+    def scaled_dot_product_attention(self, query: NDArray, key: NDArray, value: NDArray, attn_mask: Optional[NDArray] = None) -> NDArray:
         self.scaled_factor = 1 / math.sqrt(query.shape[-1])
         attn_weight = query @ key.swapaxes(-1,-2) * self.scaled_factor
         if attn_mask is not None:

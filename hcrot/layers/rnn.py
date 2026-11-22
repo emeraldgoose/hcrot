@@ -1,8 +1,9 @@
+import math
 from typing import *
 from typing_extensions import *
 
 from numpy.typing import NDArray
-import numpy as np
+from hcrot.backend import np
 
 from .module import Module, Parameter
 from hcrot.utils import sigmoid
@@ -28,7 +29,7 @@ class RNNBase(Module):
         elif mode == 'LSTM':
             gate_size = 4 * self.hidden_size
         else:
-            ValueError(f'Unrecognized RNN mode: {mode}')
+            raise ValueError(f'Unrecognized RNN mode: {mode}')
         
         for k in range(self.num_layers):
             self.param_names += [f'weight_ih_l{k}', f'weight_hh_l{k}', f'bias_ih_l{k}', f'bias_hh_l{k}']
@@ -43,9 +44,9 @@ class RNNBase(Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        sqrt_k = np.sqrt(1 / self.hidden_size)
+        sqrt_k = math.sqrt(1 / self.hidden_size)
         for key in self.param_names:
-            setattr(self, key, np.random.uniform(-sqrt_k, sqrt_k, getattr(self,key).shape))
+            setattr(self, key, np.random.uniform(-sqrt_k, sqrt_k, tuple(getattr(self,key).shape)))
     
     def forward(self, x: NDArray):
         pass
@@ -112,7 +113,7 @@ class RNN(RNNBase):
                 if self.nonlinearity == 'tanh':
                     self.h[l][t] = np.tanh(hs_t)
                 else:
-                    self.relu_mask[l][t] = hs_t > 0
+                    self.relu_mask[l, t] = hs_t > 0
                     self.h[l][t] = self.relu_mask[l][t] * hs_t
                 
                 out[t] = self.h[l][t]
@@ -211,10 +212,10 @@ class LSTM(RNNBase):
 
             for t in range(T):
                 tmp = np.dot(x[t], w_ih.T) + b_ih + np.dot(self.h[l][t-1], w_hh.T) + b_hh
-                self.i[l][t] = sigmoid(tmp[:, :H])
-                self.f[l][t] = sigmoid(tmp[:, H:H*2])
-                self.g[l][t] = np.tanh(tmp[:, H*2:H*3])
-                self.o[l][t] = sigmoid(tmp[:, H*3:])
+                self.i[l, t] = sigmoid(tmp[:, :H])
+                self.f[l, t] = sigmoid(tmp[:, H:H*2])
+                self.g[l, t] = np.tanh(tmp[:, H*2:H*3])
+                self.o[l, t] = sigmoid(tmp[:, H*3:])
                 self.c[l][t] = self.f[l][t] * self.c[l][t-1] + self.i[l][t] * self.g[l][t]
                 self.h[l][t] = self.o[l][t] * np.tanh(self.c[l][t])
                 out[t] = self.h[l][t]

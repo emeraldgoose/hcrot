@@ -8,7 +8,7 @@ from .transformer import Transformer, TransformerEncoderLayer, TransformerDecode
 from .module import Module, Sequential, ModuleList, Parameter, ModuleDict
 from .norm import LayerNorm, GroupNorm
 from .diffusion import ResidualBlock, Attention, Upsample, UNetModel
-from .diffusion_scheduler import DDPMScheduler
+from .diffusion_scheduler import DDPMScheduler, FlowMatchEulerDiscreteScheduler
 from .gpt import GPTEmbedding, GPTBlock
 
 __all__ = [
@@ -22,6 +22,6 @@ __all__ = [
     'Module', 'Sequential', 'ModuleList', 'Parameter', "ModuleDict",
     'LayerNorm', 'GroupNorm',
     'ResidualBlock', 'Attention', 'Upsample', 'UNetModel',
-    'DDPMScheduler',
+    'DDPMScheduler', 'FlowMatchEulerDiscreteScheduler',
     'GPTEmbedding', 'GPTBlock'
 ]

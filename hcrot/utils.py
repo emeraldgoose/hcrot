@@ -2,13 +2,14 @@ from typing import *
 from typing_extensions import *
 import pickle, os, math
 
+import numpy as _host_np
 from numpy.typing import NDArray
-import numpy as np
+from hcrot.backend import np
 
 def one_hot_encoding(x: NDArray, y: NDArray) -> NDArray:
-    ret = np.zeros_like(x)
-    ret[np.arange(y.size), y]=1
-    return ret
+    # Functional (no in-place indexed assignment) so it works on MLX as well.
+    y = np.reshape(y, (-1,))
+    return (np.arange(x.shape[1])[None, :] == y[:, None]).astype(x.dtype)
 
 def sigmoid(x: NDArray) -> NDArray:
     return 1 / (1 + np.exp(-x))
@@ -37,7 +38,7 @@ def load(path: str) -> Mapping[str, NDArray]:
 def masked_fill(x, mask, fill_value):
     if x.ndim != mask.ndim:
         mask = np.broadcast_to(mask, x.shape)
-    return np.where(mask.astype(bool), fill_value, x)
+    return np.where(mask, fill_value, x)
 
 def _calculated_fan_in_and_fan_out(weight: NDArray) -> Tuple[int, int]:
     if weight.ndim < 2:
@@ -54,53 +55,43 @@ def xavier_uniform_(weight: NDArray, gain: float = 1.0) -> NDArray:
     fan_in, fan_out = _calculated_fan_in_and_fan_out(weight)
     std = gain * math.sqrt(2.0 / float(fan_in + fan_out))
     a = math.sqrt(3.0) * std
-    return np.random.uniform(-a, a, weight.shape)
+    return np.random.uniform(-a, a, tuple(weight.shape))
+
+def _nearest_indices(n_in: int, n_out: int):
+    # Index maps are tiny host constants, so they are computed with plain NumPy
+    # (``linspace(endpoint=False)`` is not available in MLX).
+    allocs = _host_np.linspace(0, n_in, n_out, endpoint=False)
+    return _host_np.clip(_host_np.floor(allocs).astype(_host_np.int32), 0, n_in - 1)
+
+def _out_size(n_in: int, scale_factor, size) -> int:
+    return int(math.floor(n_in * scale_factor)) if scale_factor else int(size)
 
 def interpolate(inputs: NDArray, scale_factor: Optional[int] = None, size: Optional[int] = None, mode: str = "nearest"):
-    if mode not in ("nearest"):
+    if mode != "nearest":
         raise ValueError(f"Not supported mode: {mode}")
 
     B, C, H_in, W_in = inputs.shape
-    H_out = np.floor(H_in * scale_factor).astype(np.int32) if scale_factor else size
-    W_out = np.floor(W_in * scale_factor).astype(np.int32) if scale_factor else size
-    out = np.zeros((B, C, H_out, W_out), dtype=inputs.dtype)
+    H_out = _out_size(H_in, scale_factor, size)
+    W_out = _out_size(W_in, scale_factor, size)
 
-    row_allocs = np.linspace(0, H_in, H_out, endpoint=False)
-    row_indices = np.floor(row_allocs).astype(int)
+    rows = _nearest_indices(H_in, H_out)
+    cols = _nearest_indices(W_in, W_out)
 
-    col_allocs = np.linspace(0, W_in, W_out, endpoint=False)
-    col_indices = np.floor(col_allocs).astype(int)
-
-    row_indices = np.clip(row_indices, 0, H_in - 1)
-    col_indices = np.clip(col_indices, 0, W_in - 1)
-
-    for n in range(B):
-        for c in range(C):
-            out[n,c] = inputs[n,c][row_indices[:, None], col_indices[None, :]]
-
-    return out
+    out = np.take(inputs, rows, axis=2)
+    return np.take(out, cols, axis=3)
 
 def interpolate_backward(dz: NDArray, origin_x: NDArray, mode: str = "nearest"):
-    if mode not in ("nearest"):
+    if mode != "nearest":
         raise ValueError(f"Not supported mode: {mode}")
     
     B, C, H_in, W_in = origin_x.shape
     H_out, W_out = dz.shape[2:]
-    dx = np.zeros_like(origin_x)
 
-    row_allocs = np.linspace(0, H_in, H_out, endpoint=False)
-    row_indices = np.floor(row_allocs).astype(int)
+    rows = _nearest_indices(H_in, H_out)
+    cols = _nearest_indices(W_in, W_out)
 
-    col_allocs = np.linspace(0, W_in, W_out, endpoint=False)
-    col_indices = np.floor(col_allocs).astype(int)
-
-    row_indices = np.clip(row_indices, 0, H_in - 1)
-    col_indices = np.clip(col_indices, 0, W_in - 1)
-
-    (x, y) = np.meshgrid(row_indices, col_indices, indexing='ij')
-
-    for n in range(B):
-        for c in range(C):
-            np.add.at(dx[n,c], (x,y), dz[n,c])
-    
-    return dx
+    # Scatter-add expressed as two matmuls with one-hot selection matrices
+    # (no in-place ``add.at``, so it is identical on NumPy and MLX).
+    R = (_host_np.arange(H_in)[:, None] == rows[None, :]).astype(_host_np.float32)  # (H_in, H_out)
+    Ct = (cols[:, None] == _host_np.arange(W_in)[None, :]).astype(_host_np.float32)  # (W_out, W_in)
+    return np.matmul(np.matmul(R, dz), Ct)

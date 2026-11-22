@@ -1,8 +1,12 @@
+import math
 from typing import Union, Tuple
 from numpy.typing import NDArray
 
 from .module import Module, Parameter
 from hcrot.utils import *
+
+def _pair(value):
+    return (value, value) if isinstance(value, int) else tuple(value)
 
 def im2col(input_data, filter_h, filter_w, stride=1, padding=0):
     """Image to Column"""
@@ -17,7 +21,7 @@ def im2col(input_data, filter_h, filter_w, stride=1, padding=0):
         y_max = y + stride[0]*H_out
         for x in range(filter_w):
             x_max = x + stride[1]*W_out
-            col[:, :, y, x, :, :] = img[:, :, y:y_max:stride[1], x:x_max:stride[1]]
+            col[:, :, y, x, :, :] = img[:, :, y:y_max:stride[0], x:x_max:stride[1]]
 
     col = col.transpose(0, 4, 5, 1, 2, 3).reshape(B * H_out * W_out, -1)
     return col
@@ -53,23 +57,15 @@ class Conv2d(Module):
         self.in_channel = in_channel
         self.out_channel = out_channel
         
-        self.kernel_size = kernel_size
-        if isinstance(kernel_size, int):
-            self.kernel_size = (kernel_size, kernel_size)
-
-        self.stride = stride
-        if isinstance(stride, int):
-            self.stride = (stride, stride)
-        
-        self.padding = padding
-        if isinstance(padding, int):
-            self.padding = (padding, padding)
+        self.kernel_size = _pair(kernel_size)
+        self.stride = _pair(stride)
+        self.padding = _pair(padding)
         
         self.reset_parameters()
         self.X = None
 
     def reset_parameters(self) -> None:
-        sqrt_k = np.sqrt(1 / (self.in_channel * sum(self.kernel_size)))
+        sqrt_k = math.sqrt(1 / (self.in_channel * sum(self.kernel_size)))
         setattr(self, 'weight', Parameter(np.random.uniform(-sqrt_k, sqrt_k, (self.out_channel, self.in_channel, *self.kernel_size))))
         setattr(self, 'bias', Parameter(np.random.uniform(-sqrt_k, sqrt_k, (self.out_channel, 1))))
     
@@ -123,17 +119,17 @@ class ConvTranspose2d(Module):
 
         self.in_channels = in_channels
         self.out_channels = out_channels
-        self.kernel_size = (kernel_size,kernel_size)
-        self.stride = (stride,stride)
-        self.padding = (padding,padding)
-        self.out_padding = (out_padding,out_padding)
-        self.dilation = (dilation,dilation)
+        self.kernel_size = _pair(kernel_size)
+        self.stride = _pair(stride)
+        self.padding = _pair(padding)
+        self.out_padding = _pair(out_padding)
+        self.dilation = _pair(dilation)
         self.groups = groups
         self.X = None
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        sqrt_k = np.sqrt(1 / (self.in_channels * np.sum(self.kernel_size)))
+        sqrt_k = math.sqrt(1 / (self.in_channels * sum(self.kernel_size)))
         setattr(self, 'weight', Parameter(np.random.uniform(-sqrt_k, sqrt_k, (self.in_channels, self.out_channels // self.groups, *self.kernel_size))))
         setattr(self, 'bias', Parameter(np.random.uniform(-sqrt_k, sqrt_k, (self.out_channels, 1))))
 
@@ -159,7 +155,7 @@ class ConvTranspose2d(Module):
         col = im2col(padded_x, self.kernel_size[0], self.kernel_size[1], stride=(1, 1), padding=(0, 0))
 
         reshaped_weight = flipped_weights.reshape(
-            self.in_channels, self.out_channels // self.groups, np.prod(self.kernel_size)
+            self.in_channels, self.out_channels // self.groups, math.prod(self.kernel_size)
             ) # (C_out, C_in//groups * kh * kw)
         reshaped_weight = reshaped_weight.transpose(1, 0, 2).reshape(self.out_channels, -1)
 
@@ -167,16 +163,13 @@ class ConvTranspose2d(Module):
         
         output = col_out.reshape(B, H_out, W_out, self.out_channels).transpose(0, 3, 1, 2)
 
-        for c_out in range(self.out_channels):
-            output[:, c_out, :, :] += self.bias[c_out]
-
-        return output
+        return output + self.bias.reshape(1, self.out_channels, 1, 1)
 
     def backward(self, dz: NDArray) -> Tuple[NDArray, NDArray, NDArray]:
         B = dz.shape[0]
         _, _, H_in, W_in = self.X.shape
 
-        db = np.sum(dz, axis=(0, 2, 3))
+        db = np.sum(dz, axis=(0, 2, 3)).reshape(self.bias.shape)
 
         dz_reshaped = dz.transpose(0, 2, 3, 1).reshape(-1, self.out_channels) # (B * H_out * W_out, out_channels)
 
