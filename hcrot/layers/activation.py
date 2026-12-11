@@ -1,8 +1,9 @@
+import math
 from typing import *
 from typing_extensions import *
 
 from numpy.typing import NDArray
-import numpy as np
+from hcrot._backend import np
 
 from .module import Module, Parameter
 from hcrot.utils import *
@@ -20,30 +21,9 @@ class Softmax(Module):
         return self.output
     
     def backward(self, dz: NDArray) -> NDArray:
-        # powered by gpt-4o
-        dx = np.zeros_like(dz)
-        
-        # Move the axis of interest to be the last axis
-        transposed_axes = list(range(dz.ndim))
-        transposed_axes[self.dim], transposed_axes[-1] = transposed_axes[-1], transposed_axes[self.dim]
-        transposed_dout = np.transpose(dz, transposed_axes)
-        transposed_softmax = np.transpose(self.output, transposed_axes)
-        transposed_dx = np.transpose(dx, transposed_axes)
-        
-        # Get the shape of the transposed arrays
-        shape = transposed_dout.shape
-        batch_size = shape[:-1]
-        
-        # Compute the gradient for the softmax
-        for idx in np.ndindex(batch_size):
-            s = transposed_softmax[idx].reshape(-1, 1)
-            jacobian = np.diagflat(s) - np.dot(s, s.T)
-            transposed_dx[idx] = np.dot(jacobian, transposed_dout[idx])
-        
-        # Transpose back to the original axes
-        dx = np.transpose(transposed_dx, transposed_axes)
-        
-        return dx
+        # Jacobian-vector product: dx_i = s_i * (dz_i - sum_j s_j * dz_j)
+        s = self.output
+        return s * (dz - np.sum(s * dz, axis=self.dim, keepdims=True))
     
     def extra_repr(self) -> str:
         return f'dim={self.dim}'
@@ -77,11 +57,13 @@ class GELU(Module):
     
     def forward(self, x: NDArray) -> NDArray:
         self.x = x
-        return x * 0.5 * (1 + np.tanh(np.sqrt(2 / np.pi) * (x + 0.044715 * x**3)))
+        # 상수는 math.sqrt(파이썬 float)로 — np.sqrt(스칼라)는 0-d float64 배열이 되어
+        # fp32 활성화 전체를 float64로 끌어올린다 (A10 fp64 ~1/64 처리량 + fc_out dw 중간행렬 2배 OOM)
+        return x * 0.5 * (1 + np.tanh(math.sqrt(2 / math.pi) * (x + 0.044715 * x**3)))
     
     def backward(self, dz: NDArray) -> NDArray:
-        tanh_y = np.tanh(np.sqrt(2 / np.pi) * (self.x + 0.044715 * self.x**3))
-        dy_dx = np.sqrt(2 / np.pi) * (1 + 3 * 0.044715 * self.x**2)
+        tanh_y = np.tanh(math.sqrt(2 / math.pi) * (self.x + 0.044715 * self.x**3))
+        dy_dx = math.sqrt(2 / math.pi) * (1 + 3 * 0.044715 * self.x**2)
         dx = 0.5 * (1 + tanh_y) + 0.5 * self.x * (1 - tanh_y**2) * dy_dx
         return dz * dx
     
@@ -203,9 +185,9 @@ class MultiHeadAttention(Module):
         d_attn_output = d_attn_output.reshape(self.attn_output_transposed.shape).transpose(1,2,0,3)
         dQ, dK, dV = self.scaled_dot_product_attention_backward(d_attn_output)
         
-        dQ = dQ.reshape(np.prod(dQ.shape[:2]), *dQ.shape[2:]).swapaxes(0,1) # (tgt_len, bsz * num_heads, head_dim)
-        dK = dK.reshape(np.prod(dK.shape[:2]), *dK.shape[2:]).swapaxes(0,1) # (src_len, bsz * num_heads, head_dim)
-        dV = dV.reshape(np.prod(dV.shape[:2]), *dV.shape[2:]).swapaxes(0,1) # (src_len, bsz * num_heads, head_dim)
+        dQ = dQ.reshape(dQ.shape[0] * dQ.shape[1], *dQ.shape[2:]).swapaxes(0,1) # (tgt_len, bsz * num_heads, head_dim)
+        dK = dK.reshape(dK.shape[0] * dK.shape[1], *dK.shape[2:]).swapaxes(0,1) # (src_len, bsz * num_heads, head_dim)
+        dV = dV.reshape(dV.shape[0] * dV.shape[1], *dV.shape[2:]).swapaxes(0,1) # (src_len, bsz * num_heads, head_dim)
         
         dQ = dQ.reshape(-1, bsz, self.embed_dim) # (tgt_len, bsz, embed_dim)
         dK = dK.reshape(-1, bsz, self.embed_dim) # (src_len, bsz, embed_dim)

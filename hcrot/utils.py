@@ -3,7 +3,7 @@ from typing_extensions import *
 import pickle, os, math
 
 from numpy.typing import NDArray
-import numpy as np
+from hcrot._backend import np
 
 def one_hot_encoding(x: NDArray, y: NDArray) -> NDArray:
     ret = np.zeros_like(x)
@@ -86,7 +86,6 @@ def interpolate_backward(dz: NDArray, origin_x: NDArray, mode: str = "nearest"):
     
     B, C, H_in, W_in = origin_x.shape
     H_out, W_out = dz.shape[2:]
-    dx = np.zeros_like(origin_x)
 
     row_allocs = np.linspace(0, H_in, H_out, endpoint=False)
     row_indices = np.floor(row_allocs).astype(int)
@@ -97,10 +96,11 @@ def interpolate_backward(dz: NDArray, origin_x: NDArray, mode: str = "nearest"):
     row_indices = np.clip(row_indices, 0, H_in - 1)
     col_indices = np.clip(col_indices, 0, W_in - 1)
 
-    (x, y) = np.meshgrid(row_indices, col_indices, indexing='ij')
-
-    for n in range(B):
-        for c in range(C):
-            np.add.at(dx[n,c], (x,y), dz[n,c])
-    
-    return dx
+    # np.add.at 산란은 CuPy가 ufunc.at을 미지원하므로, 최근접 업샘플의 역변환을
+    # 매핑 행렬의 전치 곱으로 계산한다: dx = R^T @ dz @ C (R·C는 행/열 one-hot 매핑).
+    # 결과는 np.add.at 축적과 정확히 동일(중복 인덱스 포함)하며 numpy/cupy 공통으로 동작한다.
+    R = np.zeros((H_out, H_in), dtype=dz.dtype)
+    R[np.arange(H_out), row_indices] = 1
+    C = np.zeros((W_out, W_in), dtype=dz.dtype)
+    C[np.arange(W_out), col_indices] = 1
+    return np.matmul(np.matmul(R.T, dz), C)

@@ -1,6 +1,6 @@
 from typing_extensions import *
 
-import numpy as np
+from hcrot._backend import np  # 호스트 numpy가 아닌 백엔드 배열( cupy )을 쓴다 — GPU 학습 지원
 from numpy.typing import NDArray
 
 from .layer import Linear, Identity, Dropout, Embedding
@@ -100,7 +100,7 @@ class ResidualBlock(Module):
         dtemb = np.sum(dz_, axis=(2,3))
 
         dtemb, dw_time_emb_linear, db_time_emb_linear = self.time_emb_proj.backward(dtemb)
-        dw['time_emb_proj.1.weight'], db['time_emb_proj.1.bias'] = dw_time_emb_linear, db_time_emb_linear
+        dw['time_emb_proj.weight'], db['time_emb_proj.bias'] = dw_time_emb_linear, db_time_emb_linear
 
         dz_ = self.nonlinearity1.backward(dz_)
         
@@ -348,6 +348,7 @@ class UNetModel(Module):
             attention_head_dim: Optional[int] = 8,
             freq_shift: int = 0,
             num_class_embeds: int = None,
+            text_embed_dim: Optional[int] = None,
         ):
         super().__init__()
         self.sample_size = sample_size
@@ -356,6 +357,7 @@ class UNetModel(Module):
         self.block_out_channels = block_out_channels
         self.freq_shift = freq_shift
         self.num_class_embeds = num_class_embeds
+        self.text_embed_dim = text_embed_dim
         
         timestep_input_dim = block_out_channels[0]
         self.time_embed_dim = time_embed_dim or block_out_channels[0] * 4
@@ -366,9 +368,13 @@ class UNetModel(Module):
             Linear(self.time_embed_dim, self.time_embed_dim)
         )
 
-        self.class_embedding = Embedding(
-            num_embeddings=num_class_embeds, embedding_dim=self.time_embed_dim
-        )
+        if text_embed_dim is not None:
+            # 텍스트(예: CLIP) 임베딩 조건 — (B, text_embed_dim)을 time_embed_dim로 프로젝션해 합산
+            self.class_embedding = Linear(text_embed_dim, self.time_embed_dim)
+        else:
+            self.class_embedding = Embedding(
+                num_embeddings=num_class_embeds, embedding_dim=self.time_embed_dim
+            )
 
         self.conv_in = Conv2d(
             in_channel=in_channels,
@@ -425,7 +431,7 @@ class UNetModel(Module):
 
     def forward(self, sample: Union[int, NDArray], timesteps: NDArray, class_labels: Optional[NDArray] = None) -> NDArray:
         class_embeds = None
-        if self.num_class_embeds is not None:
+        if self.text_embed_dim is not None or self.num_class_embeds is not None:
             class_embeds = self.class_embedding(class_labels)
 
         # time
@@ -494,6 +500,7 @@ class UNetModel(Module):
     
     def backward(self, dz: NDArray) -> Tuple[NDArray, NDArray, Dict[str, NDArray], Dict[str, NDArray]]:
         dx, dw, db = np.zeros_like(dz), {}, {}
+        valid = {name for name, _ in self.named_parameters()}  # 실제 파라미터 경로만 dw/db에 수용 (캐시 키 걸러짐)
 
         # post-process
         dz, dw_conv_out, db_conv_out = self.conv_out.backward(dz)
@@ -513,13 +520,13 @@ class UNetModel(Module):
             if isinstance(upsample, Upsample):
                 dz_sample, dw_upsample, db_upsample = upsample.backward(dz_sample)
                 for k, v in dw_upsample.items():
-                    param = f'up_blocks.{i}.2.{k}'
-                    if param in self.parameters.keys():
+                    param = f'up_blocks.{i}.3.{k}'
+                    if param in valid:
                         dw[param] = v
                 
                 for k, v in db_upsample.items():
-                    param = f'up_blocks.{i}.2.{k}'
-                    if param in self.parameters.keys():
+                    param = f'up_blocks.{i}.3.{k}'
+                    if param in valid:
                         db[param] = v
             else:
                 dz_sample = upsample.backward(dz_sample)
@@ -528,12 +535,12 @@ class UNetModel(Module):
             demb = demb_upblock3 if demb is None else demb + demb_upblock3
             for k, v in dw_block3.items():
                 param = f'up_blocks.{i}.2.{k}'
-                if param in self.parameters.keys():
+                if param in valid:
                     dw[param] = v
 
             for k, v in db_block3.items():
                 param = f'up_blocks.{i}.2.{k}'
-                if param in self.parameters.keys():
+                if param in valid:
                     db[param] = v
 
             _channel = self.res_samples_channels.pop()
@@ -544,12 +551,12 @@ class UNetModel(Module):
             demb += demb_upblock2
             for k, v in dw_block2.items():
                 param = f'up_blocks.{i}.1.{k}'
-                if param in self.parameters.keys():
+                if param in valid:
                     dw[param] = v
 
             for k, v in db_block2.items():
                 param = f'up_blocks.{i}.1.{k}'
-                if param in self.parameters.keys():
+                if param in valid:
                     db[param] = v
 
             _channel = self.res_samples_channels.pop()
@@ -560,12 +567,12 @@ class UNetModel(Module):
             demb += demb_upblock1
             for k, v in dw_block1.items():
                 param = f'up_blocks.{i}.0.{k}'
-                if param in self.parameters.keys():
+                if param in valid:
                     dw[param] = v
 
             for k, v in db_block1.items():
                 param = f'up_blocks.{i}.0.{k}'
-                if param in self.parameters.keys():
+                if param in valid:
                     db[param] = v
 
             _channel = self.res_samples_channels.pop()
@@ -577,35 +584,35 @@ class UNetModel(Module):
         demb += demb_mid_block2
         for k, v in dw_mid_block2.items():
             param = f'mid_block2.{k}'
-            if param in self.parameters.keys():
+            if param in valid:
                 dw[param] = v
 
         for k, v in db_mid_block2.items():
             param = f'mid_block2.{k}'
-            if param in self.parameters.keys():
+            if param in valid:
                 db[param] = v
 
         dz_sample, dw_mid_attn, db_mid_attn = self.mid_attn.backward(dz_sample)
         for k, v in dw_mid_attn.items():
             param = f'mid_attn.{k}'
-            if param in self.parameters.keys():
+            if param in valid:
                 dw[param] = v
         
         for k, v in db_mid_attn.items():
             param = f'mid_attn.{k}'
-            if param in self.parameters.keys():
+            if param in valid:
                 db[param] = v
         
         dz_sample, demb_mid_block1, dw_mid_block1, db_mid_block1 = self.mid_block1.backward(dz_sample)
         demb += demb_mid_block1
         for k, v in dw_mid_block1.items():
             param = f'mid_block1.{k}'
-            if param in self.parameters.keys():
+            if param in valid:
                 dw[param] = v
 
         for k, v in db_mid_block1.items():
             param = f'mid_block1.{k}'
-            if param in self.parameters.keys():
+            if param in valid:
                 db[param] = v
 
         # down
@@ -623,12 +630,12 @@ class UNetModel(Module):
             demb += demb_downblock2
             for k, v in dw_block2.items():
                 param = f'down_blocks.{i}.1.{k}'
-                if param in self.parameters.keys():
+                if param in valid:
                     dw[param] = v
 
             for k, v in db_block2.items():
                 param = f'down_blocks.{i}.1.{k}'
-                if param in self.parameters.keys():
+                if param in valid:
                     db[param] = v
 
             dres_sample = up_block_dres_samples.pop()
@@ -636,13 +643,18 @@ class UNetModel(Module):
             demb += demb_downblock1
             for k, v in dw_block1.items():
                 param = f'down_blocks.{i}.0.{k}'
-                if param in self.parameters.keys():
+                if param in valid:
                     dw[param] = v
 
             for k, v in db_block1.items():
                 param = f'down_blocks.{i}.0.{k}'
-                if param in self.parameters.keys():
+                if param in valid:
                     db[param] = v
+
+        # 초기 스킵(conv_in 출력) 그래디언트 합산 — up 경로 분할에서 마지막까지 남는 dres를 더한다
+        # (forward의 down_block_res_samples=[sample] 초기 스킵에 대한 역전파, 누락 시 conv_in 그래디언트 불완전)
+        dres_sample = up_block_dres_samples.pop()
+        dz_sample = dz_sample + dres_sample
 
         # pre-process
         dx, dw_conv_in, db_conv_in = self.conv_in.backward(dz_sample)
@@ -650,7 +662,12 @@ class UNetModel(Module):
         db['conv_in.bias'] = db_conv_in
         
         # class embedding
-        if self.num_class_embeds is not None:
+        if self.text_embed_dim is not None:
+            # Linear 조건 — 입력(텍스트 임베딩) 그래디언트는 학습 대상이 아니므로 버림
+            _, dw_class_emb, db_class_emb = self.class_embedding.backward(demb)
+            dw['class_embedding.weight'] = dw_class_emb
+            db['class_embedding.bias'] = db_class_emb
+        elif self.num_class_embeds is not None:
             _, dw_class_emb = self.class_embedding.backward(demb)
             dw['class_embedding.weight'] = dw_class_emb
 

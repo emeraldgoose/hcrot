@@ -3,7 +3,7 @@ from collections import OrderedDict
 from typing import *
 from typing_extensions import *
 
-import numpy as np
+from hcrot._backend import np, to_host, to_device
 from numpy.typing import NDArray
 
 T = TypeVar("T", bound="Module")
@@ -53,9 +53,9 @@ class Module:
 
         if isinstance(self, Sequential):
             module = self[int(target[0])]
-            if len(target) > 0:
+            if len(target) > 1:  # 단일 요소면 재귀하지 않는다 — ''.join(target[1:])로 빈 경로 조회되는 버그 수정
                 return module.get_submodule('.'.join(target[1:]))
-            return self[int(target[0])]
+            return module
         
         if isinstance(self, ModuleList):
             module: T = self[int(target[0])]
@@ -94,9 +94,11 @@ class Module:
         if self._forward_depth == 2:
             Module.computational_graph.append((id(self), self))
 
-        out = self.forward(*args, **kwargs)
-
-        Module._forward_depth -= 1
+        try:
+            out = self.forward(*args, **kwargs)
+        finally:
+            # ensure depth is restored even if execution is cancelled/interrupted mid-forward
+            Module._forward_depth -= 1
         return out
 
     def train(self):
@@ -110,7 +112,7 @@ class Module:
             module.eval()
 
     def state_dict(self) -> Dict[str, NDArray]:
-        return {name: param.copy() for name, param in self.named_parameters()}
+        return {name: to_host(param) for name, param in self.named_parameters()}
 
     def load_state_dict(self, state_dict: Dict[str, NDArray]) -> None:
         named_params = dict(self.named_parameters())
@@ -125,7 +127,7 @@ class Module:
             
             module_name, param_name = name.rsplit('.', 1)
             module = self.get_submodule(module_name)
-            module.__setattr__(param_name, Parameter(value))
+            module.__setattr__(param_name, Parameter(to_device(value)))
 
     def add_module(self, name: str, module: T) -> None:
         self._modules[name] = module

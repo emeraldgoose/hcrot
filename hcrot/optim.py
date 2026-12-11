@@ -98,6 +98,26 @@ class Optimizer:
                     new_weight = self.weight_update(f'{name}.{k}', getattr(module.get_submodule(module_name), param), v, self.lr_rate)
                     module.get_submodule(module_name).__setattr__(param, new_weight)
 
+            elif isinstance(module, LoopedCore):
+                dz, dw, db = module.backward(dz)
+                # dw/db는 공유 파라미터가 0번 사본 경로로 병합되어 있다.
+                # in-place 갱신 — setattr로 객체를 교체하면 재귀 블록 사본 간 공유(tying)가 끊긴다.
+                for k, v in {**dw, **db}.items():
+                    i = k.rindex('.')
+                    module_name, param = k[:i], k[i+1:]
+                    p = getattr(module.get_submodule(module_name), param)
+                    updated = self.weight_update(f'{name}.{k}', p, v, self.lr_rate)
+                    p[...] = updated
+
+            elif isinstance(module, JiTModel):
+                dz, _, dw, db = module.backward(dz)
+                # JiTModel.backward가 전 서브트리를 순회해 dw/db를 상대 경로 키로 반환
+                for k, v in {**dw, **db}.items():
+                    i = k.rindex('.')
+                    module_name, param = k[:i], k[i+1:]
+                    new_weight = self.weight_update(f'{name}.{k}', getattr(module.get_submodule(module_name), param), v, self.lr_rate)
+                    module.get_submodule(module_name).__setattr__(param, new_weight)
+
             else:
                 dz = module.backward(dz)
     

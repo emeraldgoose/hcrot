@@ -15,7 +15,7 @@ class MSELoss:
             self.enc = one_hot_encoding(y_pred, y_true)
             squared_errors = np.power(y_pred - self.enc, 2)
             return squared_errors.mean()
-        elif y_true.dtype == np.float_:
+        elif y_true.dtype.kind == 'f':  # float16/32/64 모두 — fp32 학습 경로 지원
             squared_errors = np.power(y_pred - y_true, 2)
             return squared_errors.mean()
         else:
@@ -24,7 +24,7 @@ class MSELoss:
     def backward(self) -> NDArray:
         if self.y_true.dtype == np.int_:
             return 2 * (self.y_pred - self.enc) / self.y_pred.size
-        elif self.y_true.dtype == np.float_:
+        elif self.y_true.dtype.kind == 'f':
             return 2 * (self.y_pred - self.y_true) / self.y_pred.size
         else:
             raise TypeError()

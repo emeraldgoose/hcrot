@@ -1,8 +1,9 @@
 from typing_extensions import *
 from dataclasses import dataclass
 
-import numpy as np
+from hcrot._backend import np  # GPU(CuPy) 학습을 위해 호스트 numpy 대신 백엔드 사용
 from numpy.typing import *
+from typing_extensions import *
 
 import hcrot
 
@@ -148,3 +149,85 @@ class DDPMScheduler:
         else:
             prev_t = timestep - 1
         return prev_t
+
+
+@dataclass
+class FlowMatchEulerDiscreteSchedulerOutput(OrderedDict):
+    def __init__(self, prev_sample: NDArray):
+        self.prev_sample = prev_sample
+
+class FlowMatchEulerDiscreteScheduler:
+    """Flow Matching 오일러 스케줄러 — diffusers FlowMatchEulerDiscreteScheduler의 numpy 포팅.
+
+    학습: t를 이산화해 timesteps[i] (== sigmas[i] * num_train_timesteps)를 모델에 넘기고
+        x_t = (1 - sigma) * x0 + sigma * noise, 목표(속도) v = noise - x0 — velocity 예측.
+    샘플링: 오일러 적분 x_{t+dt} = x_t + dt * v_hat, dt = sigma_next - sigma (< 0, 노이즈→데이터).
+    sigma = timestep / num_train_timesteps (timesteps = sigmas * N이므로 정확한 역변환).
+    """
+
+    def __init__(
+            self,
+            num_train_timesteps: int = 1000,
+            shift: float = 1.0,
+        ):
+        timesteps = np.linspace(1, num_train_timesteps, num_train_timesteps, dtype=np.float32)[::-1].copy()
+        sigmas = timesteps / num_train_timesteps
+        sigmas = shift * sigmas / (1 + (shift - 1) * sigmas)  # timestep shifting (SD3 방식)
+        self.timesteps = (sigmas * num_train_timesteps).astype(np.float32)
+
+        self.num_train_timesteps = num_train_timesteps
+        self.num_inference_steps = None
+        self.shift = shift
+        self.sigmas = sigmas.astype(np.float32)
+        self.sigma_min = float(self.sigmas[-1])
+        self.sigma_max = float(self.sigmas[0])
+        self.init_noise_sigma = 1.0  # flow matching은 모델 입력/초기 노이즈 스케일링이 불필요
+
+    def scale_model_input(self, sample: NDArray, timestep: Optional[NDArray] = None) -> NDArray:
+        return sample
+
+    def set_timesteps(self, num_inference_steps: Optional[int] = None) -> None:
+        if num_inference_steps is None:
+            raise ValueError('num_inference_steps must be provided')
+
+        t = np.linspace(
+            self.sigma_max * self.num_train_timesteps,
+            self.sigma_min * self.num_train_timesteps,
+            num_inference_steps,
+            dtype=np.float32,
+        )
+        sigmas = t / self.num_train_timesteps
+        sigmas = self.shift * sigmas / (1 + (self.shift - 1) * sigmas)
+
+        self.num_inference_steps = num_inference_steps
+        self.timesteps = (sigmas * self.num_train_timesteps).astype(np.float32)
+        self.sigmas = np.append(sigmas, np.float32(0.0)).astype(np.float32)  # 종단 sigma 0
+
+    def scale_noise(self, sample: NDArray, timestep: NDArray, noise: NDArray) -> NDArray:
+        """학습용 forward process — x_t = (1 - sigma) * x0 + sigma * noise.
+
+        timestep은 sample과 같은 백엔드의 배열(호스트 numpy / cupy)로 넘긴다.
+        numpy 모듈 함수를 쓰지 않아 어느 백엔드에서든 동작한다.
+        """
+        sigma = timestep / self.num_train_timesteps
+        sigma = sigma.reshape((-1,) + (1,) * (sample.ndim - sigma.ndim))
+        return sigma * noise + (1.0 - sigma) * sample
+
+    def step(
+        self,
+        model_output: NDArray,
+        timestep: NDArray,
+        sample: NDArray,
+    ) -> FlowMatchEulerDiscreteSchedulerOutput:
+        index = self._index_for_timestep(timestep)
+        sigma = self.sigmas[index]
+        sigma_next = self.sigmas[index + 1]
+        dt = sigma_next - sigma
+        prev_sample = sample + dt * model_output
+        return FlowMatchEulerDiscreteSchedulerOutput(prev_sample=prev_sample)
+
+    def _index_for_timestep(self, timestep) -> int:
+        indices = np.nonzero(self.timesteps == timestep)[0]
+        if len(indices) == 0:
+            raise ValueError(f'timestep {timestep} is not in the schedule')
+        return int(indices[0])

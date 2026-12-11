@@ -1,7 +1,6 @@
 from numpy.typing import NDArray
 from typing import Tuple
-import random
-import numpy as np
+from hcrot._backend import np
 
 class Dataloader:
     def __init__(self, X: NDArray, y: NDArray, batch_size: int = 1, shuffle: bool = True) -> None:
@@ -9,7 +8,8 @@ class Dataloader:
         self.data, self.label = np.array(X), np.array(y)
         self.batch_size = batch_size
         if shuffle:
-            random.shuffle(self.idx)
+            # python random.shuffle은 cupy 배열에서 오동작(비동기 setitem)하므로 백엔드 shuffle 사용
+            np.random.shuffle(self.idx)
         self.chunk = np.array_split(self.idx, len(X) // batch_size, axis=0)
         self.position = 0
 

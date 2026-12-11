@@ -1,6 +1,6 @@
 from typing import Optional, Tuple
 
-import numpy as np
+from hcrot._backend import np
 from numpy.typing import NDArray
 
 from .module import Module, Parameter
@@ -29,7 +29,7 @@ class Linear(Module):
         dw = np.matmul(self.X.swapaxes(-1,-2), dz)
         if dw.ndim == 3:
             dw = np.sum(dw, axis=0)
-        db = np.sum(dz, axis=tuple(np.arange(len(dz.shape))[:-1]))
+        db = np.sum(dz, axis=tuple(range(dz.ndim - 1)))  # 마지막 축 제외 합 — python int여야 cupy axis로 유효
         dx = np.matmul(dz, self.weight.swapaxes(-1,-2))
         return dx, dw, db
 

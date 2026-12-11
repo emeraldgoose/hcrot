@@ -123,11 +123,11 @@ class GroupNorm(Module):
         return normalized
 
     def backward(self, dz: NDArray) -> Tuple[NDArray, Optional[NDArray], Optional[NDArray]]:
-        dx, dw, db = np.zeros_like(self.input.shape), None, None
+        dx, dw, db = np.zeros(self.input.shape), None, None  # zeros_like(tuple)은 cupy가 거부 — dx는 아래에서 재계산된다
 
         dz = np.reshape(dz, (self.batch_size, self.num_groups, self.num_channels // self.num_groups, -1))
 
-        E = np.prod(dz.shape[2:]) # number of elements per group
+        E = math.prod(dz.shape[2:]) # number of elements per group — cupy.prod은 튜플 입력 미지원
         x = self.input.reshape(self.batch_size, self.num_groups, self.num_channels // self.num_groups, -1)
 
         mean = self.mean

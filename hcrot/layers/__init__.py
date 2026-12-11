@@ -8,8 +8,10 @@ from .transformer import Transformer, TransformerEncoderLayer, TransformerDecode
 from .module import Module, Sequential, ModuleList, Parameter, ModuleDict
 from .norm import LayerNorm, GroupNorm
 from .diffusion import ResidualBlock, Attention, Upsample, UNetModel
-from .diffusion_scheduler import DDPMScheduler
+from .diffusion_scheduler import DDPMScheduler, FlowMatchEulerDiscreteScheduler
 from .gpt import GPTEmbedding, GPTBlock
+from .looped import LoopedCore
+from .jit import RMSNorm, SwiGLU, JiTBlock, TimestepEmbedder, CondEmbedder, PatchEmbed, FinalLayer, JiTModel
 
 __all__ = [
     'Softmax', 'Sigmoid', 'ReLU', 'GELU', 'MultiHeadAttention', 'SiLU',
@@ -22,6 +24,7 @@ __all__ = [
     'Module', 'Sequential', 'ModuleList', 'Parameter', "ModuleDict",
     'LayerNorm', 'GroupNorm',
     'ResidualBlock', 'Attention', 'Upsample', 'UNetModel',
-    'DDPMScheduler',
-    'GPTEmbedding', 'GPTBlock'
+    'DDPMScheduler', 'FlowMatchEulerDiscreteScheduler',
+    'GPTEmbedding', 'GPTBlock', 'LoopedCore',
+    'RMSNorm', 'SwiGLU', 'JiTBlock', 'TimestepEmbedder', 'CondEmbedder', 'PatchEmbed', 'FinalLayer', 'JiTModel'
 ]

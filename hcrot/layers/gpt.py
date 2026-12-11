@@ -2,7 +2,7 @@ import copy
 from typing import *
 from typing_extensions import *
 
-import numpy as np
+from hcrot._backend import np
 from numpy.typing import NDArray
 
 from .layer import Linear, Embedding

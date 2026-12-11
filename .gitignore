@@ -1,1 +1,6 @@
 .DS_Store
+*.npy
+*.pt
+*.pkl
+datasets/korean_stem_wiki/
+datasets/korean_tales/
