@@ -1,3 +1,4 @@
+import weakref
 from itertools import chain
 from collections import OrderedDict
 from typing import *
@@ -15,7 +16,29 @@ def _forward_unimplemented(self, *input: Any) -> None:
         f'Module [{type(self).__name__}] is missing the required "forward" function'
     )
 
+# id(array) -> weakref to the array (or the array itself when it cannot be
+# weakly referenced).  Holding strong references here made every temporary
+# ``Parameter(...)`` (e.g. an updated copy that is only copied into an existing
+# parameter in place) live forever -- a per-step memory leak.
 _PARAMETER_OBJECTS = {}
+
+
+def _register_parameter(value):
+    key = id(value)
+    try:
+        def _drop(ref, key=key):
+            if _PARAMETER_OBJECTS.get(key) is ref:
+                _PARAMETER_OBJECTS.pop(key, None)
+        _PARAMETER_OBJECTS[key] = weakref.ref(value, _drop)
+    except TypeError:               # array type without weakref support
+        _PARAMETER_OBJECTS[key] = value
+
+
+def _tracked_parameter(key):
+    tracked = _PARAMETER_OBJECTS.get(key)
+    if isinstance(tracked, weakref.ref):
+        return tracked()
+    return tracked
 
 
 class _ParameterMeta(type):
@@ -23,7 +46,7 @@ class _ParameterMeta(type):
         # Parameters are backend-native arrays, not ndarray subclasses. Track
         # factory-created tensors so ordinary activation/cache arrays are not
         # accidentally registered as trainable parameters.
-        tracked = _PARAMETER_OBJECTS.get(id(instance))
+        tracked = _tracked_parameter(id(instance))
         return tracked is not None and tracked is instance
 
 
@@ -36,7 +59,7 @@ class Parameter(metaclass=_ParameterMeta):
     """
     def __new__(cls, data):
         value = asarray(data)
-        _PARAMETER_OBJECTS[id(value)] = value
+        _register_parameter(value)
         return value
 
 def _to_backend(value):

@@ -348,6 +348,7 @@ class UNetModel(Module):
             attention_head_dim: Optional[int] = 8,
             freq_shift: int = 0,
             num_class_embeds: int = None,
+            text_embed_dim: Optional[int] = None,
         ):
         super().__init__()
         self.sample_size = sample_size
@@ -356,6 +357,7 @@ class UNetModel(Module):
         self.block_out_channels = block_out_channels
         self.freq_shift = freq_shift
         self.num_class_embeds = num_class_embeds
+        self.text_embed_dim = text_embed_dim
         
         timestep_input_dim = block_out_channels[0]
         self.time_embed_dim = time_embed_dim or block_out_channels[0] * 4
@@ -366,7 +368,10 @@ class UNetModel(Module):
             Linear(self.time_embed_dim, self.time_embed_dim)
         )
 
-        if num_class_embeds is not None:
+        if text_embed_dim is not None:
+            # clip (B, text_embed_dim) -> clip @ self.class_embedding: (B, time_embed_dim)
+            self.class_embedding = Linear(text_embed_dim, self.time_embed_dim)
+        else:
             self.class_embedding = Embedding(
                 num_embeddings=num_class_embeds, embedding_dim=self.time_embed_dim
             )
@@ -426,7 +431,7 @@ class UNetModel(Module):
 
     def forward(self, sample: Union[int, NDArray], timesteps: NDArray, class_labels: Optional[NDArray] = None) -> NDArray:
         class_embeds = None
-        if self.num_class_embeds is not None:
+        if self.text_embed_dim is not None or self.num_class_embeds is not None:
             class_embeds = self.class_embedding(class_labels)
 
         # time
@@ -657,7 +662,11 @@ class UNetModel(Module):
         db['conv_in.bias'] = db_conv_in
         
         # class embedding
-        if self.num_class_embeds is not None:
+        if self.text_embed_dim is not None:
+            _, dw_class_emb, db_class_emb = self.class_embedding.backward(demb)
+            dw['class_embedding.weight'] = dw_class_emb
+            db['class_embedding.bias'] = db_class_emb
+        elif self.num_class_embeds is not None:
             _, dw_class_emb = self.class_embedding.backward(demb)
             dw['class_embedding.weight'] = dw_class_emb
 
