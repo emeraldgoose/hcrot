@@ -41,6 +41,8 @@ SFT 단계에서 어휘를 바꾸지 않도록 특수 토큰을 처음부터 예
 | `<\|assistant\|>` | 3 | SFT 어시스턴트 턴 |
 | `<\|end\|>` | 4 | 턴 종료 |
 | `<\|pad\|>` | 5 | 패딩 |
+| `<\|think\|>` | 6 | reasoning 구간 시작 (예약) |
+| `<\|/think\|>` | 7 | reasoning 구간 종료 (예약) |
 
 ```bash
 pip install -r requirements-train.txt

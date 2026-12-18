@@ -22,6 +22,8 @@ SPECIAL_TOKENS = [
     '<|assistant|>',
     '<|end|>',
     '<|pad|>',
+    '<|think|>',
+    '<|/think|>',
 ]
 
 
