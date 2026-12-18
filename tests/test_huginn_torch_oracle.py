@@ -168,5 +168,99 @@ class TestComposedChainOracle(TorchOracleTestCase):
             self.assert_close(dw_mlp[name], param_t.grad)
 
 
+def rope_torch(x, start_pos=0, base=50000.0):
+    """Half-split RoPE in float64, independent of the hcrot tables."""
+    head_dim = x.shape[-1]
+    theta = base ** (-2 * torch.arange(head_dim // 2, dtype=torch.float64) / head_dim)
+    positions = torch.arange(start_pos, start_pos + x.shape[-2], dtype=torch.float64)
+    angles = positions[:, None] * theta[None, :]
+    cos = torch.cat([angles.cos()] * 2, dim=-1)
+    sin = torch.cat([angles.sin()] * 2, dim=-1)
+    half = head_dim // 2
+    rotated_half = torch.cat([-x[..., half:], x[..., :half]], dim=-1)
+    return x * cos + rotated_half * sin
+
+
+def attention_torch(x_t, params_t, num_heads, start_pos=0):
+    bsz, seq, embed_dim = x_t.shape
+    head_dim = embed_dim // num_heads
+
+    def split(t):
+        return t.reshape(bsz, seq, num_heads, head_dim).transpose(1, 2)
+
+    q = rope_torch(split(x_t @ params_t['q_proj.weight'] + params_t['q_proj.bias']), start_pos)
+    k = rope_torch(split(x_t @ params_t['k_proj.weight'] + params_t['k_proj.bias']), start_pos)
+    v = split(x_t @ params_t['v_proj.weight'])
+    attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    merged = attn.transpose(1, 2).reshape(bsz, seq, embed_dim)
+    return merged @ params_t['out_proj.weight']
+
+
+class TestCausalSelfAttentionOracle(TorchOracleTestCase):
+    def test_forward_backward(self):
+        attn = layers.CausalSelfAttention(16, num_heads=4)
+        x = self.rng.standard_normal((2, 5, 16))
+        dz = self.rng.standard_normal(x.shape)
+
+        y = attn(x, start_pos=3)
+        dx, dw, db = attn.backward(dz)
+
+        x_t = to_torch(x, requires_grad=True)
+        params_t = {
+            name: to_torch(param, requires_grad=True)
+            for name, param in attn.named_parameters()
+        }
+        y_t = attention_torch(x_t, params_t, num_heads=4, start_pos=3)
+        y_t.backward(to_torch(dz))
+
+        # hcrot caches RoPE cos/sin in float32, hence the looser tolerance.
+        self.assert_close(y, y_t, atol=1e-6)
+        self.assert_close(dx, x_t.grad, atol=1e-6)
+        for name, param_t in params_t.items():
+            grad = dw[name] if name in dw else db[name]
+            self.assert_close(grad, param_t.grad, atol=1e-6)
+
+
+class TestSandwichBlockOracle(TorchOracleTestCase):
+    def test_forward_backward(self):
+        block = layers.SandwichBlock(16, num_heads=4, hidden_dim=32)
+        x = self.rng.standard_normal((2, 5, 16))
+        dz = self.rng.standard_normal(x.shape)
+
+        y = block(x)
+        dx, dw, db = block.backward(dz)
+
+        x_t = to_torch(x, requires_grad=True)
+        params_t = {
+            name: to_torch(param, requires_grad=True)
+            for name, param in block.named_parameters()
+        }
+
+        def rms_norm(t, weight):
+            return F.rms_norm(t, (t.shape[-1],), weight, 1e-6)
+
+        attn_params = {
+            name[len('attn.'):]: param
+            for name, param in params_t.items() if name.startswith('attn.')
+        }
+        h = rms_norm(
+            x_t + attention_torch(rms_norm(x_t, params_t['norm1.weight']), attn_params, 4),
+            params_t['norm2.weight'],
+        )
+        normed = rms_norm(h, params_t['norm3.weight'])
+        hidden = (
+            F.silu(normed @ params_t['mlp.gate_proj.weight'])
+            * (normed @ params_t['mlp.up_proj.weight'])
+        )
+        y_t = rms_norm(h + hidden @ params_t['mlp.down_proj.weight'], params_t['norm4.weight'])
+        y_t.backward(to_torch(dz))
+
+        self.assert_close(y, y_t, atol=1e-6)
+        self.assert_close(dx, x_t.grad, atol=1e-6)
+        for name, param_t in params_t.items():
+            grad = dw[name] if name in dw else db[name]
+            self.assert_close(grad, param_t.grad, atol=1e-6)
+
+
 if __name__ == '__main__':
     unittest.main()

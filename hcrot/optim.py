@@ -100,7 +100,7 @@ class Optimizer:
                 else:
                     dz, _, _ = module.backward(dz)
             
-            elif isinstance(module, (GPTBlock, SwiGLU)):
+            elif isinstance(module, (GPTBlock, SwiGLU, CausalSelfAttention, SandwichBlock)):
                 dz, dw, db = module.backward(dz)
                 for k, v in {**dw, **db}.items():
                     i = k.rindex('.')
