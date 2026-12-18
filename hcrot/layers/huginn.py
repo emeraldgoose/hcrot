@@ -1,14 +1,15 @@
 import math
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
+import numpy as _host_np
 from numpy.typing import NDArray
 
 from hcrot.backend import np
 from hcrot.utils import masked_fill
 
-from .layer import Linear
+from .layer import Embedding, Linear
 from .mlp import SwiGLU
-from .module import Module, Parameter
+from .module import Module, ModuleList, Parameter
 from .norm import RMSNorm
 from .rope import RotaryEmbedding
 
@@ -201,3 +202,301 @@ class SandwichBlock(Module):
 
     def extra_repr(self) -> str:
         return 'embed_dim={}, num_heads={}'.format(self.embed_dim, self.num_heads)
+
+
+def _add_grads(target: Dict[str, NDArray], prefix: str, grads: Dict[str, NDArray]) -> None:
+    """Accumulate ``grads`` into ``target`` under ``prefix``."""
+    for key, value in grads.items():
+        name = f'{prefix}.{key}' if prefix else key
+        if name in target:
+            target[name] = target[name] + value
+        else:
+            target[name] = value
+
+
+class Huginn(Module):
+    """Recurrent-depth language model (Geiping et al., 2025).
+
+        e = P(x)                      prelude: embed + sandwich blocks
+        s_0 ~ N(0, sigma_s^2 I)       random initial state
+        s_i = R(e, s_{i-1})           shared core, iterated r times
+        logits = C(s_r) @ E^T         coda + tied embedding head
+
+    The core starts each iteration with an adapter on ``[s_{i-1}; e]``
+    so the input is re-injected at every step. The final RMSNorm
+    (``ln_f``) is shared: it rescales the recurrent state before the
+    coda and again before the head, as in the original implementation.
+
+    Backward uses recompute (checkpointing) over the core: forward
+    keeps only the last ``backprop_iterations + 1`` states, and each
+    core step is re-run during backward to restore the per-layer
+    caches that repeated calls would otherwise overwrite. Gradients
+    flow through only the last ``backprop_iterations`` iterations
+    (truncated backpropagation); the prelude still receives gradients
+    through the input injection in those iterations.
+
+    Defaults are the reduced shape proposed for hcrot: (1, 2, 1)
+    layers at embed_dim 512. The original model is (2, 4, 2) at 5280.
+    """
+
+    def __init__(self,
+                 vocab_size: int,
+                 embed_dim: int = 512,
+                 num_heads: int = 8,
+                 prelude_layers: int = 1,
+                 core_layers: int = 2,
+                 coda_layers: int = 1,
+                 hidden_dim: Optional[int] = None,
+                 max_seq_len: Optional[int] = None,
+                 rope_base: float = 50000.0,
+                 mean_iterations: int = 4,
+                 backprop_iterations: int = 8
+        ) -> None:
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.prelude_layers = prelude_layers
+        self.core_layers = core_layers
+        self.coda_layers = coda_layers
+        self.mean_iterations = mean_iterations
+        self.backprop_iterations = backprop_iterations
+        self.embedding_scale = math.sqrt(embed_dim)
+
+        def make_blocks(count: int) -> ModuleList:
+            return ModuleList([
+                SandwichBlock(embed_dim, num_heads, hidden_dim=hidden_dim,
+                              max_seq_len=max_seq_len, rope_base=rope_base)
+                for _ in range(count)
+            ])
+
+        self.token_embedding = Embedding(vocab_size, embed_dim)
+        self.prelude = make_blocks(prelude_layers)
+        self.adapter = Linear(2 * embed_dim, embed_dim, bias=False)
+        self.core = make_blocks(core_layers)
+        self.coda = make_blocks(coda_layers)
+        self.ln_f = RMSNorm(embed_dim)
+
+        self._reset_parameters()
+
+        # Forward caches for backward.
+        self._e = None
+        self._states: List[NDArray] = []
+        self._num_iterations = 0
+        self._final_hidden = None
+        self._start_pos = 0
+
+    # ------------------------------------------------------------------
+    # Initialization (Takase et al., as used by Huginn)
+    # ------------------------------------------------------------------
+
+    def _truncated_normal(self, shape: Tuple[int, ...], std: float) -> NDArray:
+        values = np.random.normal(0.0, std, size=shape)
+        return np.clip(values, -3 * std, 3 * std)
+
+    def _reset_parameters(self) -> None:
+        h = self.embed_dim
+        effective_depth = (
+            self.prelude_layers
+            + self.mean_iterations * self.core_layers
+            + self.coda_layers
+        )
+        std = math.sqrt(2 / (5 * h))
+        out_std = std / math.sqrt(2 * effective_depth)
+
+        self.token_embedding.weight = Parameter(
+            self._truncated_normal(tuple(self.token_embedding.weight.shape), std))
+        self.adapter.weight = Parameter(
+            self._truncated_normal(tuple(self.adapter.weight.shape), std))
+
+        for blocks in (self.prelude, self.core, self.coda):
+            for block in blocks:
+                for name, param in list(block.named_parameters()):
+                    if name.endswith('out_proj.weight') or name.endswith('down_proj.weight'):
+                        value = self._truncated_normal(tuple(param.shape), out_std)
+                    elif name.endswith('.bias'):
+                        value = np.zeros(tuple(param.shape))
+                    elif 'norm' in name:
+                        value = np.ones(tuple(param.shape))
+                    else:
+                        value = self._truncated_normal(tuple(param.shape), std)
+                    module_name, param_name = name.rsplit('.', 1)
+                    block.get_submodule(module_name).__setattr__(param_name, Parameter(value))
+        self.ln_f.weight = Parameter(np.ones(tuple(self.ln_f.weight.shape)))
+
+    # ------------------------------------------------------------------
+    # Forward
+    # ------------------------------------------------------------------
+
+    def sample_iterations(self, rng: Optional[_host_np.random.Generator] = None) -> int:
+        """Sample r from the log-normal Poisson distribution.
+
+        tau ~ N(log(mean_iterations) - sigma^2 / 2, sigma), sigma = 1/2
+        r ~ Poisson(exp(tau)) + 1
+        """
+        rng = rng if rng is not None else _host_np.random.default_rng()
+        sigma = 0.5
+        tau = rng.normal(math.log(self.mean_iterations) - sigma ** 2 / 2, sigma)
+        return int(rng.poisson(math.exp(tau))) + 1
+
+    def _initial_state(self, shape: Tuple[int, ...]) -> NDArray:
+        # sigma_s^2 = 2/5, truncated at 3 sigma.
+        std = math.sqrt(2 / 5)
+        return self._truncated_normal(shape, std)
+
+    def _core_step(self, state: NDArray, e: NDArray, start_pos: int) -> NDArray:
+        x = self.adapter(np.concatenate([state, e], axis=-1))
+        for block in self.core:
+            x = block(x, start_pos=start_pos)
+        return x
+
+    def forward(self,
+                tokens: NDArray,
+                num_iterations: Optional[int] = None,
+                initial_state: Optional[NDArray] = None,
+                start_pos: int = 0,
+                rng: Optional[_host_np.random.Generator] = None
+        ) -> NDArray:
+        # tokens: (bsz, seq) of token ids. Returns logits (bsz, seq, vocab).
+        if num_iterations is None:
+            if self.training:
+                num_iterations = self.sample_iterations(rng)
+            else:
+                num_iterations = self.mean_iterations
+        if num_iterations < 1:
+            raise ValueError('num_iterations must be at least 1')
+        self._num_iterations = num_iterations
+        self._start_pos = start_pos
+
+        e = self.token_embedding(tokens) * self.embedding_scale
+        for block in self.prelude:
+            e = block(e, start_pos=start_pos)
+        self._e = e
+
+        if initial_state is not None:
+            state = initial_state
+        else:
+            state = self._initial_state(tuple(e.shape))
+
+        # Keep only the states the truncated backward needs: the input
+        # of each of the last backprop_iterations steps, plus s_r.
+        keep = min(num_iterations, self.backprop_iterations) + 1
+        states = [state]
+        for _ in range(num_iterations):
+            state = self._core_step(state, e, start_pos)
+            states.append(state)
+            if len(states) > keep:
+                states.pop(0)
+        self._states = states
+
+        x = self.ln_f(state)
+        for block in self.coda:
+            x = block(x, start_pos=start_pos)
+        self._final_hidden = self.ln_f(x)
+        return self._final_hidden @ self.token_embedding.weight.swapaxes(-1, -2)
+
+    # ------------------------------------------------------------------
+    # Backward (recompute + truncated backpropagation)
+    # ------------------------------------------------------------------
+
+    def backward(self, dz: NDArray) -> Tuple[Dict[str, NDArray], Dict[str, NDArray]]:
+        """Gradients w.r.t. all parameters, given d loss / d logits."""
+        dw: Dict[str, NDArray] = {}
+        db: Dict[str, NDArray] = {}
+
+        # Tied head: logits = final_hidden @ E^T.
+        weight = self.token_embedding.weight
+        d_final = dz @ weight
+        d_embedding_head = (
+            dz.reshape(-1, self.vocab_size).swapaxes(-1, -2)
+            @ self._final_hidden.reshape(-1, self.embed_dim)
+        )
+
+        # ln_f, second use (before the head). Its cache still holds the
+        # coda output from forward.
+        d_x, ln_f_dw, _ = self.ln_f.backward(d_final)
+        _add_grads(dw, 'ln_f', {'weight': ln_f_dw})
+
+        for i in reversed(range(self.coda_layers)):
+            d_x, block_dw, block_db = self.coda[i].backward(d_x)
+            _add_grads(dw, f'coda.{i}', block_dw)
+            _add_grads(db, f'coda.{i}', block_db)
+
+        # ln_f, first use (rescaling s_r). The second use overwrote its
+        # cache, so recompute the forward on s_r to restore it.
+        self._recompute(lambda: self.ln_f(self._states[-1]))
+        d_state, ln_f_dw, _ = self.ln_f.backward(d_x)
+        _add_grads(dw, 'ln_f', {'weight': ln_f_dw})
+
+        # Core iterations, last backprop_iterations only. Each step is
+        # recomputed from its stored input state to restore the caches
+        # of the shared adapter/blocks before calling backward.
+        d_e = np.zeros(tuple(self._e.shape))
+        for state_in in reversed(self._states[:-1]):
+            self._recompute(lambda s=state_in: self._core_step(s, self._e, self._start_pos))
+            for i in reversed(range(self.core_layers)):
+                d_state, block_dw, block_db = self.core[i].backward(d_state)
+                _add_grads(dw, f'core.{i}', block_dw)
+                _add_grads(db, f'core.{i}', block_db)
+            d_concat, adapter_dw, _ = self.adapter.backward(d_state)
+            _add_grads(dw, 'adapter', {'weight': adapter_dw})
+            d_state = d_concat[..., :self.embed_dim]
+            d_e = d_e + d_concat[..., self.embed_dim:]
+        # If truncated, d_state now points into the detached state and
+        # is discarded; d_e only collected the last iterations' injections.
+
+        for i in reversed(range(self.prelude_layers)):
+            d_e, block_dw, block_db = self.prelude[i].backward(d_e)
+            _add_grads(dw, f'prelude.{i}', block_dw)
+            _add_grads(db, f'prelude.{i}', block_db)
+
+        _, d_embedding_input = self.token_embedding.backward(d_e * self.embedding_scale)
+        _add_grads(dw, 'token_embedding',
+                   {'weight': d_embedding_input + d_embedding_head})
+
+        return dw, db
+
+    @staticmethod
+    def _recompute(fn) -> None:
+        """Re-run a forward fragment during backward to restore caches.
+
+        Raises the forward depth so nested calls are not recorded as a
+        new computational graph or treated as a module boundary.
+        """
+        Module._forward_depth += 2
+        try:
+            fn()
+        finally:
+            Module._forward_depth -= 2
+
+    # ------------------------------------------------------------------
+    # Inference
+    # ------------------------------------------------------------------
+
+    def generate(self,
+                 tokens: NDArray,
+                 max_new_tokens: int,
+                 num_iterations: Optional[int] = None
+        ) -> NDArray:
+        """Greedy generation by full recompute (no KV cache yet)."""
+        was_training = self.training
+        self.eval()
+        try:
+            tokens = _host_np.array(tokens)
+            for _ in range(max_new_tokens):
+                logits = self(tokens, num_iterations=num_iterations)
+                next_token = _host_np.argmax(
+                    _host_np.asarray(logits)[:, -1, :], axis=-1, keepdims=True)
+                tokens = _host_np.concatenate([tokens, next_token], axis=1)
+            return tokens
+        finally:
+            if was_training:
+                self.train()
+
+    def extra_repr(self) -> str:
+        return ('vocab_size={}, embed_dim={}, num_heads={}, '
+                'shape=({}, {}, {}), mean_iterations={}, '
+                'backprop_iterations={}').format(
+                    self.vocab_size, self.embed_dim, self.num_heads,
+                    self.prelude_layers, self.core_layers, self.coda_layers,
+                    self.mean_iterations, self.backprop_iterations)

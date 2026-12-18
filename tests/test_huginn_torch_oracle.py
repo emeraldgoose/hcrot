@@ -10,6 +10,7 @@ Note the weight-layout difference: hcrot Linear stores weight as
 (out_features, in_features), so oracle code transposes where needed.
 """
 
+import math
 import unittest
 
 import numpy as np
@@ -196,6 +197,27 @@ def attention_torch(x_t, params_t, num_heads, start_pos=0):
     return merged @ params_t['out_proj.weight']
 
 
+def sandwich_torch(x_t, params_t, num_heads):
+    """Sandwich block from a flat parameter dict (block-local names)."""
+    def rms_norm(t, weight):
+        return F.rms_norm(t, (t.shape[-1],), weight, 1e-6)
+
+    attn_params = {
+        name[len('attn.'):]: param
+        for name, param in params_t.items() if name.startswith('attn.')
+    }
+    h = rms_norm(
+        x_t + attention_torch(rms_norm(x_t, params_t['norm1.weight']), attn_params, num_heads),
+        params_t['norm2.weight'],
+    )
+    normed = rms_norm(h, params_t['norm3.weight'])
+    hidden = (
+        F.silu(normed @ params_t['mlp.gate_proj.weight'])
+        * (normed @ params_t['mlp.up_proj.weight'])
+    )
+    return rms_norm(h + hidden @ params_t['mlp.down_proj.weight'], params_t['norm4.weight'])
+
+
 class TestCausalSelfAttentionOracle(TorchOracleTestCase):
     def test_forward_backward(self):
         attn = layers.CausalSelfAttention(16, num_heads=4)
@@ -236,27 +258,65 @@ class TestSandwichBlockOracle(TorchOracleTestCase):
             for name, param in block.named_parameters()
         }
 
-        def rms_norm(t, weight):
-            return F.rms_norm(t, (t.shape[-1],), weight, 1e-6)
-
-        attn_params = {
-            name[len('attn.'):]: param
-            for name, param in params_t.items() if name.startswith('attn.')
-        }
-        h = rms_norm(
-            x_t + attention_torch(rms_norm(x_t, params_t['norm1.weight']), attn_params, 4),
-            params_t['norm2.weight'],
-        )
-        normed = rms_norm(h, params_t['norm3.weight'])
-        hidden = (
-            F.silu(normed @ params_t['mlp.gate_proj.weight'])
-            * (normed @ params_t['mlp.up_proj.weight'])
-        )
-        y_t = rms_norm(h + hidden @ params_t['mlp.down_proj.weight'], params_t['norm4.weight'])
+        y_t = sandwich_torch(x_t, params_t, num_heads=4)
         y_t.backward(to_torch(dz))
 
         self.assert_close(y, y_t, atol=1e-6)
         self.assert_close(dx, x_t.grad, atol=1e-6)
+        for name, param_t in params_t.items():
+            grad = dw[name] if name in dw else db[name]
+            self.assert_close(grad, param_t.grad, atol=1e-6)
+
+
+class TestHuginnOracle(TorchOracleTestCase):
+    def test_forward_backward_full_model(self):
+        # Whole model reassembled in PyTorch: prelude, recurrent core
+        # with input injection, shared ln_f, coda, tied head. Compared
+        # at r=3 with full backprop (k >= r).
+        model = layers.Huginn(vocab_size=20, embed_dim=16, num_heads=4,
+                              hidden_dim=32, backprop_iterations=8)
+        tokens = self.rng.integers(0, 20, (2, 4))
+        initial_state = self.rng.standard_normal((2, 4, 16)) * 0.1
+
+        logits = model(tokens, num_iterations=3, initial_state=initial_state)
+        dz = self.rng.standard_normal(logits.shape)
+        dw, db = model.backward(dz)
+
+        params_t = {
+            name: to_torch(param, requires_grad=True)
+            for name, param in model.named_parameters()
+        }
+
+        def block_params(prefix):
+            return {
+                name[len(prefix) + 1:]: param
+                for name, param in params_t.items()
+                if name.startswith(prefix + '.')
+            }
+
+        def rms_norm(t, weight):
+            return F.rms_norm(t, (t.shape[-1],), weight, 1e-6)
+
+        embedding = params_t['token_embedding.weight']
+        e = embedding[torch.as_tensor(tokens)] * math.sqrt(16)
+        for i in range(model.prelude_layers):
+            e = sandwich_torch(e, block_params(f'prelude.{i}'), num_heads=4)
+
+        state = to_torch(initial_state)
+        for _ in range(3):
+            x = torch.cat([state, e], dim=-1) @ params_t['adapter.weight']
+            for i in range(model.core_layers):
+                x = sandwich_torch(x, block_params(f'core.{i}'), num_heads=4)
+            state = x
+
+        x = rms_norm(state, params_t['ln_f.weight'])
+        for i in range(model.coda_layers):
+            x = sandwich_torch(x, block_params(f'coda.{i}'), num_heads=4)
+        x = rms_norm(x, params_t['ln_f.weight'])
+        logits_t = x @ embedding.T
+        logits_t.backward(to_torch(dz))
+
+        self.assert_close(logits, logits_t, atol=1e-6)
         for name, param_t in params_t.items():
             grad = dw[name] if name in dw else db[name]
             self.assert_close(grad, param_t.grad, atol=1e-6)

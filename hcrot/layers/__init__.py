@@ -9,7 +9,7 @@ from .module import Module, Sequential, ModuleList, Parameter, ModuleDict
 from .norm import LayerNorm, GroupNorm, RMSNorm
 from .rope import RotaryEmbedding
 from .mlp import SwiGLU
-from .huginn import CausalSelfAttention, SandwichBlock
+from .huginn import CausalSelfAttention, SandwichBlock, Huginn
 from .diffusion import ResidualBlock, Attention, Upsample, UNetModel
 from .diffusion_scheduler import DDPMScheduler, FlowMatchEulerDiscreteScheduler
 from .gpt import GPTEmbedding, GPTBlock
@@ -24,7 +24,7 @@ __all__ = [
     'Transformer', 'TransformerEncoderLayer', 'TransformerDecoderLayer', 'TransformerEncoder', 'TransformerDecoder',
     'Module', 'Sequential', 'ModuleList', 'Parameter', "ModuleDict",
     'LayerNorm', 'GroupNorm', 'RMSNorm', 'RotaryEmbedding', 'SwiGLU',
-    'CausalSelfAttention', 'SandwichBlock',
+    'CausalSelfAttention', 'SandwichBlock', 'Huginn',
     'ResidualBlock', 'Attention', 'Upsample', 'UNetModel',
     'DDPMScheduler', 'FlowMatchEulerDiscreteScheduler',
     'GPTEmbedding', 'GPTBlock'

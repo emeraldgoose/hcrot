@@ -31,6 +31,20 @@ class Optimizer:
             if isinstance(state, dict):
                 setattr(self, state_name, {key: asarray(value) for key, value in state.items()})
         dz = asarray(dz)
+
+        # A model that is itself a single dict-gradient module (e.g. a
+        # bare Huginn) has no wrapper for the graph walk below to find.
+        if isinstance(self.model, Huginn):
+            dw, db = self.model.backward(dz)
+            self._apply_dict_grads(self.model, '', dw, db)
+            self._eval_parameters()
+            return
+        if isinstance(self.model, (GPTBlock, SwiGLU, CausalSelfAttention, SandwichBlock)):
+            _, dw, db = self.model.backward(dz)
+            self._apply_dict_grads(self.model, '', dw, db)
+            self._eval_parameters()
+            return
+
         param_map = build_param_map(self.model)
 
         for id_, module in reversed(self.model.computational_graph):
@@ -100,13 +114,13 @@ class Optimizer:
                 else:
                     dz, _, _ = module.backward(dz)
             
+            elif isinstance(module, Huginn):
+                dw, db = module.backward(dz)
+                self._apply_dict_grads(module, name, dw, db)
+
             elif isinstance(module, (GPTBlock, SwiGLU, CausalSelfAttention, SandwichBlock)):
                 dz, dw, db = module.backward(dz)
-                for k, v in {**dw, **db}.items():
-                    i = k.rindex('.')
-                    module_name, param = k[:i], k[i+1:]
-                    new_weight = self.weight_update(f'{name}.{k}', getattr(module.get_submodule(module_name), param), v, self.lr_rate)
-                    module.get_submodule(module_name).__setattr__(param, new_weight)
+                self._apply_dict_grads(module, name, dw, db)
             
             elif isinstance(module, GPTEmbedding):
                 dw = module.backward(dz)
@@ -119,6 +133,18 @@ class Optimizer:
             else:
                 dz = module.backward(dz)
 
+        self._eval_parameters()
+
+    def _apply_dict_grads(self, module, name, dw, db) -> None:
+        for k, v in {**dw, **db}.items():
+            i = k.rindex('.')
+            module_name, param = k[:i], k[i+1:]
+            key = f'{name}.{k}' if name else k
+            submodule = module.get_submodule(module_name)
+            new_weight = self.weight_update(key, getattr(submodule, param), v, self.lr_rate)
+            submodule.__setattr__(param, new_weight)
+
+    def _eval_parameters(self) -> None:
         # MLX is lazy; materialize updated parameters and optimizer moments
         # once per training step rather than letting graphs grow across epochs.
         values = list(self.model.parameters())
