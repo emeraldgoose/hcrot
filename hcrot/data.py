@@ -17,6 +17,7 @@ import numpy as np
 # vocabulary change after pretraining.
 SPECIAL_TOKENS = [
     '<|begin_text|>',
+    '<|system|>',
     '<|user|>',
     '<|assistant|>',
     '<|end|>',

@@ -36,10 +36,11 @@ SFT 단계에서 어휘를 바꾸지 않도록 특수 토큰을 처음부터 예
 | 토큰 | id | 용도 |
 |-|-|-|
 | `<\|begin_text\|>` | 0 | 문서 시작 |
-| `<\|user\|>` | 1 | SFT 사용자 턴 |
-| `<\|assistant\|>` | 2 | SFT 어시스턴트 턴 |
-| `<\|end\|>` | 3 | 턴 종료 |
-| `<\|pad\|>` | 4 | 패딩 |
+| `<\|system\|>` | 1 | SFT 시스템 턴 |
+| `<\|user\|>` | 2 | SFT 사용자 턴 |
+| `<\|assistant\|>` | 3 | SFT 어시스턴트 턴 |
+| `<\|end\|>` | 4 | 턴 종료 |
+| `<\|pad\|>` | 5 | 패딩 |
 
 ```bash
 pip install -r requirements-train.txt
