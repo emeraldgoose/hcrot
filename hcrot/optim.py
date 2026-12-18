@@ -24,6 +24,23 @@ class Optimizer:
         with use_backend(self.model.backend):
             self._update(dz)
 
+    def apply_grads(self, dw, db) -> None:
+        """Apply precomputed parameter gradients (e.g. after clipping).
+
+        For dict-gradient models such as Huginn, where the caller runs
+        ``model.backward`` itself instead of ``update(dz)``.
+        """
+        if hasattr(self, 't'):
+            self.t += 1
+        with use_backend(self.model.backend):
+            for state_name in ("m", "v"):
+                state = getattr(self, state_name, None)
+                if isinstance(state, dict):
+                    setattr(self, state_name,
+                            {key: asarray(value) for key, value in state.items()})
+            self._apply_dict_grads(self.model, '', dw, db)
+            self._eval_parameters()
+
     def _update(self, dz: NDArray) -> None:
         # Optimizer state may have been initialized before backend selection.
         for state_name in ("m", "v"):
