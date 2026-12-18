@@ -1,0 +1,9 @@
+# Training-machine dependencies (Apple Silicon). The hcrot package
+# itself only needs numpy; mlx is the GPU backend, datasets streams
+# FineWeb-2, and tokenizers trains/runs the BPE tokenizer.
+# tokenizers is pinned below 1.0: the 1.0 release removed the
+# ByteLevel pre-tokenizer and does not ship training yet.
+numpy
+mlx
+datasets
+tokenizers<1.0

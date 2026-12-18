@@ -2,3 +2,5 @@
 .vscode/
 datasets
 __pycache__/
+data/
+checkpoints/
