@@ -11,15 +11,18 @@ from .module import Module
 class RotaryEmbedding(Module):
     """Rotary Position Embedding (RoPE).
 
-    위치 임베딩을 입력에 더하는 대신, Query/Key 벡터를 위치에 비례하는
-    각도로 회전시킨다. 학습 파라미터는 없다.
+    Instead of adding a positional embedding to the input, Query/Key
+    vectors are rotated by an angle proportional to their position.
+    There are no learnable parameters.
 
-    구현은 half-split(rotate_half) 방식이다. head_dim을 앞/뒤 절반으로
-    나누어 (x_i, x_{i + head_dim/2}) 쌍을 회전시키며, 이는 인접 쌍을
-    회전시키는 방식과 차원의 순열만큼만 다르다.
+    This uses the half-split (rotate_half) convention: head_dim is
+    split into two halves and pairs (x_i, x_{i + head_dim/2}) are
+    rotated, which differs from rotating adjacent pairs only by a
+    permutation of dimensions.
 
-    cos/sin 테이블은 호스트(NumPy)에 캐시하고 forward 때마다 활성
-    백엔드로 변환하므로, 같은 모듈을 NumPy와 MLX 양쪽에서 사용할 수 있다.
+    The cos/sin tables are cached on the host (NumPy) and converted to
+    the active backend on every forward, so the same module works on
+    both NumPy and MLX.
     """
 
     def __init__(self,
@@ -50,7 +53,7 @@ class RotaryEmbedding(Module):
             theta = self.base ** (-2 * i / self.head_dim)
             positions = _host_np.arange(start_pos, start_pos + seq_len, dtype=_host_np.float64)
             angles = positions[:, None] * theta[None, :]  # (seq_len, head_dim/2)
-            # half-split 방식에서는 cos/sin을 앞/뒤 절반에 복제한다.
+            # Half-split convention: duplicate cos/sin across both halves.
             cos = _host_np.concatenate([_host_np.cos(angles)] * 2, axis=-1)
             sin = _host_np.concatenate([_host_np.sin(angles)] * 2, axis=-1)
             self._cos_cache[key] = cos.astype(_host_np.float32)
@@ -84,7 +87,7 @@ class RotaryEmbedding(Module):
         return self._apply(x, start_pos, inverse=False)
 
     def backward(self, dz: NDArray, start_pos: Optional[int] = None) -> NDArray:
-        # 회전 행렬의 전치는 역회전(-theta)과 같다.
+        # The transpose of a rotation is the inverse rotation (-theta).
         if start_pos is None:
             start_pos = self._last_start_pos
         return self._apply(dz, start_pos, inverse=True)

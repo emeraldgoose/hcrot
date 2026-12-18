@@ -159,9 +159,10 @@ class GroupNorm(Module):
 class RMSNorm(Module):
     """Root Mean Square Layer Normalization.
 
-    LayerNorm과 달리 평균을 빼지 않고, 입력의 RMS(root mean square)로
-    나누기만 한다. 학습 파라미터는 스케일 ``weight``(gamma)뿐이며
-    bias는 없다. Huginn의 sandwich norm과 core 출구 정규화에 사용한다.
+    Unlike LayerNorm, this does not subtract the mean; it only divides
+    by the root mean square of the input. The only learnable parameter
+    is the scale ``weight`` (gamma); there is no bias. Used for
+    Huginn's sandwich norms and the recurrent core exit norm.
     """
 
     def __init__(self,

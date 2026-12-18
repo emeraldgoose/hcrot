@@ -11,12 +11,13 @@ from .module import Module
 class SwiGLU(Module):
     """SwiGLU feed-forward network.
 
-    ``down(silu(gate(x)) * up(x))`` 형태의 gated MLP로, Huginn의
-    gated SiLU MLP에 해당한다. 세 Linear 모두 bias가 없다.
+    Gated MLP of the form ``down(silu(gate(x)) * up(x))``, matching
+    Huginn's gated SiLU MLP. None of the three Linears has a bias.
 
-    Linear가 2개에서 3개로 늘어나므로, 파라미터 수를 기존
-    4 * embed_dim MLP와 맞추기 위해 hidden_dim 기본값은
-    ``2 * (4 * embed_dim) / 3``을 multiple_of의 배수로 올림한 값이다.
+    With three Linears instead of two, the default hidden_dim is
+    ``2 * (4 * embed_dim) / 3`` rounded up to a multiple of
+    multiple_of, keeping the parameter count close to a plain
+    4 * embed_dim MLP.
     """
 
     def __init__(self,

@@ -202,7 +202,7 @@ class RotaryEmbedding(Module):
             theta = self.base ** (-2 * i / self.head_dim)
             positions = _host_np.arange(start_pos, start_pos + seq_len, dtype=_host_np.float64)
             angles = positions[:, None] * theta[None, :]  # (seq_len, head_dim/2)
-            # half-split 방식에서는 cos/sin을 앞/뒤 절반에 복제한다.
+            # Half-split convention: duplicate cos/sin across both halves.
             cos = _host_np.concatenate([_host_np.cos(angles)] * 2, axis=-1)
             sin = _host_np.concatenate([_host_np.sin(angles)] * 2, axis=-1)
             self._cos_cache[key] = cos.astype(_host_np.float32)
@@ -250,7 +250,7 @@ $\frac{\partial L}{\partial x} = R_m^\top dz = R_{-m} dz$
         return x * cos + self._rotate_half(x) * sin
 
     def backward(self, dz: NDArray, start_pos: Optional[int] = None) -> NDArray:
-        # 회전 행렬의 전치는 역회전(-theta)과 같다.
+        # The transpose of a rotation is the inverse rotation (-theta).
         if start_pos is None:
             start_pos = self._last_start_pos
         return self._apply(dz, start_pos, inverse=True)
@@ -393,6 +393,14 @@ Ran 14 tests in 0.184s
 OK
 ```
 
+수치 기울기는 forward 수식 자체가 틀렸을 경우를 잡지 못합니다. 잘못된 수식을 미분해도 수치 기울기와는 일치하기 때문입니다. 그래서 PyTorch를 오라클(oracle)로 쓰는 대조 테스트도 추가했습니다. 같은 입력과 가중치를 PyTorch에 넣고 autograd 결과와 forward/backward를 비교하는 방식입니다. RMSNorm은 `F.rms_norm`, SwiGLU는 `F.silu` 조합, Linear는 `F.linear`와 비교했고, RoPE는 cos/sin 테이블을 float64로 독립적으로 만들어 rotate_half 수식을 autograd로 미분했습니다. 주의할 점은 가중치 레이아웃 차이입니다. hcrot Linear는 (in, out), PyTorch는 (out, in)이라 전치가 필요합니다. RMSNorm -> SwiGLU -> 잔차로 이어지는 체인도 끝에서 끝까지 비교했는데, 이 방식은 이후 sandwich 블록과 recurrent core처럼 backward가 복잡해지는 단계에서 더 중요해집니다. PyTorch는 테스트 전용이라 hcrot 자체는 의존하지 않고, 설치되어 있지 않으면 해당 테스트는 skip됩니다.
+
+```
+$ python -m unittest tests.test_huginn_torch_oracle -v
+Ran 5 tests in 1.535s
+OK
+```
+
 한 가지 한계는 MLX 백엔드 검증입니다. 지금 작업 환경에는 MLX가 없어서 NumPy로만 검증했습니다. 새 코드는 백엔드 디스패치(`hcrot.backend.np`)만 사용하고 in-place 대입을 피했으므로 MLX에서도 동작할 것으로 보지만, 고정된 state_dict를 양쪽에 넣고 출력과 기울기가 일치하는지는 맥에서 따로 확인해야 합니다.
 
 ## 다음 단계
@@ -409,7 +417,7 @@ OK
 
 - https://github.com/emeraldgoose/hcrot (`feat/huginn-foundation` 브랜치)
 - `hcrot/layers/norm.py` (RMSNorm), `hcrot/layers/rope.py`, `hcrot/layers/mlp.py`
-- `tests/test_huginn_foundation.py`
+- `tests/test_huginn_foundation.py`, `tests/test_huginn_torch_oracle.py`
 
 ## Reference
 

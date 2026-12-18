@@ -1,7 +1,8 @@
-"""Huginn 기초 모듈(RMSNorm, RoPE, SwiGLU, bias 없는 Linear) 검증.
+"""Tests for the Huginn foundation modules (RMSNorm, RoPE, SwiGLU,
+bias-free Linear).
 
-수동으로 구현한 backward가 맞는지 중심 차분(central difference)으로
-구한 수치 기울기와 비교한다. 실행:
+Hand-written backward passes are checked against numerical gradients
+from central differences. Run with:
 
     python -m unittest tests.test_huginn_foundation -v
 """
@@ -17,7 +18,7 @@ from hcrot.optim import AdamW
 
 
 def numeric_grad(scalar_fn, arr, eps=1e-6):
-    """arr의 모든 원소에 대해 중심 차분으로 수치 기울기를 구한다."""
+    """Numerical gradient of scalar_fn w.r.t. every element of arr."""
     grad = np.zeros_like(arr, dtype=np.float64)
     it = np.nditer(arr, flags=['multi_index'])
     while not it.finished:
@@ -64,11 +65,11 @@ class TestRMSNorm(FoundationTestCase):
     def test_scale_invariance_and_no_centering(self):
         norm = layers.RMSNorm(16)
         x = self.rng.standard_normal((4, 16)) + 3.0
-        # 양의 스케일을 곱해도 출력이 (거의) 변하지 않는다.
+        # Output is (nearly) invariant to positive scaling.
         self.assertTrue(np.allclose(norm(x), norm(10.0 * x), atol=1e-5))
-        # 평균을 빼지 않으므로 출력 평균이 0이 아니다.
+        # No mean centering, so the output mean is not zero.
         self.assertGreater(np.max(np.abs(np.mean(norm(x), axis=-1))), 0.1)
-        # 정규화된 벡터의 RMS는 weight가 1일 때 1이다.
+        # With weight == 1, the RMS of the output is 1.
         rms = np.sqrt(np.mean(norm(x) ** 2, axis=-1))
         self.assertTrue(np.allclose(rms, 1.0, atol=1e-5))
 
@@ -90,11 +91,11 @@ class TestRotaryEmbedding(FoundationTestCase):
         y = rope(x)
         self.assertTrue(np.allclose(
             np.linalg.norm(x, axis=-1), np.linalg.norm(y, axis=-1), atol=1e-5))
-        # backward는 역회전이므로 forward를 되돌린다.
+        # Backward is the inverse rotation, so it undoes forward.
         self.assertTrue(np.allclose(rope.backward(y), x, atol=1e-5))
 
     def test_relative_position_property(self):
-        # <R_m q, R_n k>는 절대 위치가 아니라 m - n에만 의존한다.
+        # <R_m q, R_n k> depends only on m - n, not absolute positions.
         rope = layers.RotaryEmbedding(8)
         q = self.rng.standard_normal(8)
         k = self.rng.standard_normal(8)
@@ -141,7 +142,7 @@ class TestSwiGLU(FoundationTestCase):
 
     def test_default_hidden_dim_and_param_count(self):
         mlp = layers.SwiGLU(512)
-        # 2 * (4 * 512) / 3 = 1365.33 -> 64의 배수로 올림하면 1408
+        # 2 * (4 * 512) / 3 = 1365.33, rounded up to a multiple of 64
         self.assertEqual(mlp.hidden_dim, 1408)
         num_params = sum(p.size for _, p in mlp.named_parameters())
         self.assertEqual(num_params, 3 * 512 * 1408)
