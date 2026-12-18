@@ -417,3 +417,7 @@ OK
 - [Root Mean Square Layer Normalization](https://arxiv.org/abs/1910.07467)
 - [RoFormer: Enhanced Transformer with Rotary Position Embedding](https://arxiv.org/abs/2104.09864)
 - [GLU Variants Improve Transformer](https://arxiv.org/abs/2002.05202)
+
+---
+
+*이 문서는 Meta의 Muse Spark가 작성했습니다.*
