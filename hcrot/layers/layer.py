@@ -7,36 +7,41 @@ from numpy.typing import NDArray
 from .module import Module, Parameter
 
 class Linear(Module):
-    def __init__(self, in_features: int, out_features: int) -> None:
+    def __init__(self, in_features: int, out_features: int, bias: bool = True) -> None:
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
         self.weight = Parameter(np.zeros((self.in_features, self.out_features)))
-        self.bias = Parameter(np.zeros((1, self.out_features)))
+        self.bias = Parameter(np.zeros((1, self.out_features))) if bias else None
         self.X = None
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
         sqrt_k = math.sqrt(1 / self.in_features)
         setattr(self, 'weight', Parameter(np.random.uniform(-sqrt_k, sqrt_k, tuple(self.weight.shape))))
-        setattr(self, 'bias', Parameter(np.random.uniform(-sqrt_k, sqrt_k, tuple(self.bias.shape))))
+        if self.bias is not None:
+            setattr(self, 'bias', Parameter(np.random.uniform(-sqrt_k, sqrt_k, tuple(self.bias.shape))))
 
     def forward(self, x: NDArray) -> NDArray:
         self.X = x
         mat = np.matmul(x, self.weight)
+        if self.bias is None:
+            return mat
         return mat + self.bias
 
-    def backward(self, dz: NDArray) -> Tuple[NDArray, NDArray, NDArray]:
+    def backward(self, dz: NDArray) -> Tuple[NDArray, NDArray, Optional[NDArray]]:
         dw = np.matmul(self.X.swapaxes(-1,-2), dz)
-        if dw.ndim == 3:
-            dw = np.sum(dw, axis=0)
-        db = np.sum(dz, axis=tuple(range(dz.ndim - 1)))
+        if dw.ndim > 2:
+            dw = np.sum(dw, axis=tuple(range(dw.ndim - 2)))
+        db = None
+        if self.bias is not None:
+            db = np.sum(dz, axis=tuple(range(dz.ndim - 1)))
         dx = np.matmul(dz, self.weight.swapaxes(-1,-2))
         return dx, dw, db
 
     def extra_repr(self) -> str:
-        return 'in_features={}, out_features={}, bias=True'.format(
-            self.in_features, self.out_features
+        return 'in_features={}, out_features={}, bias={}'.format(
+            self.in_features, self.out_features, self.bias is not None
         )
 
 class Flatten(Module):

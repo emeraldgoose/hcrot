@@ -39,7 +39,8 @@ class Optimizer:
             if isinstance(module, (Linear, Conv2d, ConvTranspose2d)):
                 dz, dw, db = module.backward(dz)
                 module.weight = self.weight_update(f'{name}.weight', module.weight, dw, self.lr_rate)
-                module.bias = self.weight_update(f'{name}.bias', module.bias, db, self.lr_rate)
+                if module.bias is not None:
+                    module.bias = self.weight_update(f'{name}.bias', module.bias, db, self.lr_rate)
             
             elif isinstance(module, (RNN, LSTM)):
                 dz, dw, db = module.backward(dz)
@@ -87,6 +88,10 @@ class Optimizer:
                 else:
                     dz, _, _ = module.backward(dz)
             
+            elif isinstance(module, RMSNorm):
+                dz, dw, _ = module.backward(dz)
+                module.weight = self.weight_update(f'{name}.weight', module.weight, dw, self.lr_rate)
+
             elif isinstance(module, GroupNorm):
                 if module.affine:
                     dz, dw, db = module.backward(dz)
@@ -95,7 +100,7 @@ class Optimizer:
                 else:
                     dz, _, _ = module.backward(dz)
             
-            elif isinstance(module, GPTBlock):
+            elif isinstance(module, (GPTBlock, SwiGLU)):
                 dz, dw, db = module.backward(dz)
                 for k, v in {**dw, **db}.items():
                     i = k.rindex('.')

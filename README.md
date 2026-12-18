@@ -19,3 +19,4 @@ Softmax and Sigmoid have a process of calculating in square form like e^i. If th
 | LSTM | [Link](https://emeraldgoose.github.io/pytorch/lstm-implementation/) | [notebook](./notebooks/rnn.ipynb) |
 | Transformer | [Link1](https://emeraldgoose.github.io/pytorch/transformer-scratch-implementation-1/), [Link2](https://emeraldgoose.github.io/pytorch/transformer-scratch-implementation-2/) | [notebook](./notebooks/transformer.ipynb), [simple_LM](./notebooks/simple_LM.ipynb), [simple_gpt](./notebooks/simple_gpt.ipynb) |
 | Diffusion | [Link1](https://emeraldgoose.github.io/pytorch/text-to-image-implementation/), [Link2](https://emeraldgoose.github.io/pytorch/unet-and-ddpm-implementation/) | [notebook](./notebooks/diffusion.ipynb) |
+| Looped Transformer (Huginn) | [기초 모듈 문서](./docs/huginn-foundation.md) | - |

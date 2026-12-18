@@ -5,6 +5,7 @@ from typing_extensions import *
 from numpy.typing import NDArray
 
 from .module import Module, Parameter
+from hcrot.backend import np
 from hcrot.utils import *
 
 class LayerNorm(Module):
@@ -154,3 +155,51 @@ class GroupNorm(Module):
     def extra_repr(self) -> str:
         return '{num_groups}, {num_channels}, eps={eps}, '\
             'affine={affine}'.format(**self.__dict__)
+
+class RMSNorm(Module):
+    """Root Mean Square Layer Normalization.
+
+    LayerNorm과 달리 평균을 빼지 않고, 입력의 RMS(root mean square)로
+    나누기만 한다. 학습 파라미터는 스케일 ``weight``(gamma)뿐이며
+    bias는 없다. Huginn의 sandwich norm과 core 출구 정규화에 사용한다.
+    """
+
+    def __init__(self,
+                 normalized_shape: Union[int, List, Tuple],
+                 eps: float = 1e-6
+        ) -> None:
+        super().__init__()
+        if isinstance(normalized_shape, int):
+            normalized_shape = (normalized_shape,)
+        self.normalized_shape = tuple(normalized_shape)
+        self.eps = eps
+        self.weight = Parameter(np.ones(self.normalized_shape))
+        self.input = None
+        self.x_hat = None
+        self.inv_rms = None
+
+    def _dims(self, ndim: int) -> Tuple[int, ...]:
+        return tuple(range(ndim - len(self.normalized_shape), ndim))
+
+    def forward(self, input: NDArray) -> NDArray:
+        self.input = input
+        dims = self._dims(input.ndim)
+        # inv_rms: (..., 1) -- 1 / sqrt(mean(x^2) + eps)
+        self.inv_rms = 1 / np.sqrt(np.mean(input ** 2, axis=dims, keepdims=True) + self.eps)
+        self.x_hat = input * self.inv_rms
+        return self.x_hat * self.weight
+
+    def backward(self, dz: NDArray) -> Tuple[NDArray, NDArray, None]:
+        dims = self._dims(dz.ndim)
+        reduce_dims = tuple(range(dz.ndim - len(self.normalized_shape)))
+        dw = np.sum(dz * self.x_hat, axis=reduce_dims) if reduce_dims else dz * self.x_hat
+
+        grad_xhat = dz * self.weight
+        # dx = inv_rms * (grad_xhat - x_hat * mean(grad_xhat * x_hat))
+        dx = self.inv_rms * (
+            grad_xhat - self.x_hat * np.mean(grad_xhat * self.x_hat, axis=dims, keepdims=True)
+        )
+        return dx, dw, None
+
+    def extra_repr(self) -> str:
+        return '{normalized_shape}, eps={eps}'.format(**self.__dict__)

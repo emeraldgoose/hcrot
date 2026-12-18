@@ -6,7 +6,9 @@ from .pooling import MaxPool2d, AvgPool2d
 from .rnn import RNN, LSTM
 from .transformer import Transformer, TransformerEncoderLayer, TransformerDecoderLayer, TransformerEncoder, TransformerDecoder
 from .module import Module, Sequential, ModuleList, Parameter, ModuleDict
-from .norm import LayerNorm, GroupNorm
+from .norm import LayerNorm, GroupNorm, RMSNorm
+from .rope import RotaryEmbedding
+from .mlp import SwiGLU
 from .diffusion import ResidualBlock, Attention, Upsample, UNetModel
 from .diffusion_scheduler import DDPMScheduler, FlowMatchEulerDiscreteScheduler
 from .gpt import GPTEmbedding, GPTBlock
@@ -20,7 +22,7 @@ __all__ = [
     'RNN', 'LSTM',
     'Transformer', 'TransformerEncoderLayer', 'TransformerDecoderLayer', 'TransformerEncoder', 'TransformerDecoder',
     'Module', 'Sequential', 'ModuleList', 'Parameter', "ModuleDict",
-    'LayerNorm', 'GroupNorm',
+    'LayerNorm', 'GroupNorm', 'RMSNorm', 'RotaryEmbedding', 'SwiGLU',
     'ResidualBlock', 'Attention', 'Upsample', 'UNetModel',
     'DDPMScheduler', 'FlowMatchEulerDiscreteScheduler',
     'GPTEmbedding', 'GPTBlock'
