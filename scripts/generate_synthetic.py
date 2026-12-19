@@ -22,6 +22,7 @@ import random
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 TOPICS = [
     '학교생활', '친구와의 우정', '가족', '음식과 요리', '여행', '동물',
@@ -109,6 +110,8 @@ def main():
                         help='total records to generate')
     parser.add_argument('--output', default='data/synthetic-ko.jsonl')
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--workers', type=int, default=1,
+                        help='parallel requests to the teacher')
     args = parser.parse_args()
 
     os.makedirs(os.path.dirname(args.output) or '.', exist_ok=True)
@@ -125,29 +128,29 @@ def main():
     for _ in range(done):
         build_prompt(rng)
 
+    jobs = [build_prompt(rng) for _ in range(done, args.count)]
+
+    def generate(job):
+        prompt, meta = job
+        text = call_teacher(args.base_url, args.model, prompt, args.api_key)
+        return prompt, meta, text
+
     started = time.time()
+    written = 0
     with open(args.output, 'a', encoding='utf-8') as handle:
-        for index in range(done, args.count):
-            prompt, meta = build_prompt(rng)
-            try:
-                text = call_teacher(args.base_url, args.model, prompt,
-                                    args.api_key)
-            except Exception as error:
-                print(f'request failed at {index}: {error}',
-                      file=sys.stderr)
-                print('stopping; rerun to resume from this point',
-                      file=sys.stderr)
-                break
-            if len(text) < 30:
-                continue
-            handle.write(json.dumps(
-                {'prompt': prompt, 'text': text, 'meta': meta},
-                ensure_ascii=False) + '\n')
-            handle.flush()
-            if (index + 1) % 50 == 0:
-                rate = (index + 1 - done) / (time.time() - started)
-                print(f'{index + 1}/{args.count} records, '
-                      f'{rate:.2f} records/s')
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            for prompt, meta, text in pool.map(generate, jobs):
+                if len(text) < 30:
+                    continue
+                handle.write(json.dumps(
+                    {'prompt': prompt, 'text': text, 'meta': meta},
+                    ensure_ascii=False) + '\n')
+                handle.flush()
+                written += 1
+                if written % 50 == 0:
+                    rate = written / (time.time() - started)
+                    print(f'{done + written}/{args.count} records, '
+                          f'{rate:.2f} records/s')
     print(f'done: {args.output}')
 
 
