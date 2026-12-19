@@ -78,6 +78,15 @@ def build_prompt(rng):
     return prompt, meta
 
 def stream_to_payload(raw_response: str) -> dict:
+    # Some servers ignore streaming and return one plain JSON payload;
+    # pass that through instead of parsing it as SSE and losing the text.
+    try:
+        payload = json.loads(raw_response)
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict) and payload.get('choices'):
+        return payload
+
     full_content = []
     role = "assistant"
     finish_reason = None

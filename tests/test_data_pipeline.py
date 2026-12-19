@@ -90,6 +90,30 @@ class TestSyntheticData(unittest.TestCase):
 class TestSyntheticGenerationRobustness(unittest.TestCase):
     """An overnight generation run must survive flaky teacher calls."""
 
+    def test_plain_json_and_sse_responses_both_parse(self):
+        import importlib.util
+        import json
+
+        repo = os.path.join(os.path.dirname(__file__), '..')
+        spec = importlib.util.spec_from_file_location(
+            'generate_synthetic',
+            os.path.join(repo, 'scripts', 'generate_synthetic.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        plain = json.dumps({'choices': [{'message': {
+            'role': 'assistant', 'content': '안녕하세요.'}}]})
+        payload = module.stream_to_payload(plain)
+        self.assertEqual(
+            payload['choices'][0]['message']['content'], '안녕하세요.')
+
+        sse = ('data: {"choices": [{"delta": {"content": "안녕"}}]}\n'
+               'data: {"choices": [{"delta": {"content": "하세요."}}]}\n'
+               'data: [DONE]\n')
+        payload = module.stream_to_payload(sse)
+        self.assertEqual(
+            payload['choices'][0]['message']['content'], '안녕하세요.')
+
     def test_torn_final_line_is_skipped(self):
         import json
 
