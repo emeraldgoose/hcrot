@@ -158,6 +158,18 @@ class TestHuginn(unittest.TestCase):
                                    num_iterations=2)
         self.assertEqual(generated.shape, (1, 5))
 
+    def test_generate_seeded_rng_is_reproducible(self):
+        # The initial state must be sampled once per generation, not
+        # resampled at every token, so a seeded rng reproduces output.
+        model = make_model()
+        first = model.generate(self.tokens[:1, :2], max_new_tokens=5,
+                               num_iterations=2,
+                               rng=np.random.default_rng(7))
+        second = model.generate(self.tokens[:1, :2], max_new_tokens=5,
+                                num_iterations=2,
+                                rng=np.random.default_rng(7))
+        self.assertTrue(np.array_equal(first, second))
+
 
 if __name__ == '__main__':
     unittest.main()

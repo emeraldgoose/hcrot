@@ -476,15 +476,35 @@ class Huginn(Module):
     def generate(self,
                  tokens: NDArray,
                  max_new_tokens: int,
-                 num_iterations: Optional[int] = None
+                 num_iterations: Optional[int] = None,
+                 rng: Optional[_host_np.random.Generator] = None
         ) -> NDArray:
-        """Greedy generation by full recompute (no KV cache yet)."""
+        """Greedy generation by full recompute (no KV cache yet).
+
+        The initial state is sampled once for the full generated length
+        and sliced per step, so earlier positions keep the same s_0 as
+        the sequence grows instead of being resampled every token.
+        Pass a seeded ``rng`` for reproducible generation.
+        """
         was_training = self.training
         self.eval()
         try:
             tokens = _host_np.array(tokens)
+            full_length = tokens.shape[1] + max_new_tokens
+            if rng is not None:
+                std = math.sqrt(2 / 5)
+                initial_state = np.asarray(_host_np.clip(
+                    rng.normal(0.0, std,
+                               size=(tokens.shape[0], full_length,
+                                     self.embed_dim)),
+                    -3 * std, 3 * std).astype(_host_np.float32))
+            else:
+                initial_state = self._initial_state(
+                    (tokens.shape[0], full_length, self.embed_dim))
             for _ in range(max_new_tokens):
-                logits = self(tokens, num_iterations=num_iterations)
+                logits = self(
+                    tokens, num_iterations=num_iterations,
+                    initial_state=initial_state[:, :tokens.shape[1]])
                 next_token = _host_np.argmax(
                     _host_np.asarray(logits)[:, -1, :], axis=-1, keepdims=True)
                 tokens = _host_np.concatenate([tokens, next_token], axis=1)
