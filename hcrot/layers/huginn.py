@@ -281,6 +281,8 @@ class Huginn(Module):
 
         # Forward caches for backward.
         self._e = None
+        self._core_snapshots = []
+        self._ln_f_snapshot = None
         self._states: List[NDArray] = []
         self._num_iterations = 0
         self._final_hidden = None
@@ -350,6 +352,32 @@ class Huginn(Module):
             x = block(x, start_pos=start_pos)
         return x
 
+    def _snapshot_caches(self, roots):
+        """References to cached activations of every module under roots.
+
+        Caches are replaced (not mutated) by the next forward, so
+        keeping references is enough to restore them later.
+        """
+        snapshot = []
+
+        def visit(module):
+            for name, value in vars(module).items():
+                if name == '_modules' or isinstance(value, Parameter):
+                    continue
+                if hasattr(value, 'shape') or isinstance(value, (int, float)):
+                    snapshot.append((module, name, value))
+            for child in module._modules.values():
+                visit(child)
+
+        for root in roots:
+            visit(root)
+        return snapshot
+
+    @staticmethod
+    def _restore_caches(snapshot):
+        for module, name, value in snapshot:
+            object.__setattr__(module, name, value)
+
     def forward(self,
                 tokens: NDArray,
                 num_iterations: Optional[int] = None,
@@ -382,14 +410,20 @@ class Huginn(Module):
         # of each of the last backprop_iterations steps, plus s_r.
         keep = min(num_iterations, self.backprop_iterations) + 1
         states = [state]
+        snapshots = []
         for _ in range(num_iterations):
             state = self._core_step(state, e, start_pos)
             states.append(state)
+            snapshots.append(
+                self._snapshot_caches([self.adapter, *self.core]))
             if len(states) > keep:
                 states.pop(0)
+                snapshots.pop(0)
         self._states = states
+        self._core_snapshots = snapshots
 
         x = self.ln_f(state)
+        self._ln_f_snapshot = self._snapshot_caches([self.ln_f])
         for block in self.coda:
             x = block(x, start_pos=start_pos)
         self._final_hidden = self.ln_f(x)
@@ -422,18 +456,18 @@ class Huginn(Module):
             _add_grads(dw, f'coda.{i}', block_dw)
             _add_grads(db, f'coda.{i}', block_db)
 
-        # ln_f, first use (rescaling s_r). The second use overwrote its
-        # cache, so recompute the forward on s_r to restore it.
-        self._recompute(lambda: self.ln_f(self._states[-1]))
+        # ln_f, first use (rescaling s_r). Restore its forward cache
+        # from the snapshot taken before the coda overwrote it.
+        self._restore_caches(self._ln_f_snapshot)
         d_state, ln_f_dw, _ = self.ln_f.backward(d_x)
         _add_grads(dw, 'ln_f', {'weight': ln_f_dw})
 
-        # Core iterations, last backprop_iterations only. Each step is
-        # recomputed from its stored input state to restore the caches
-        # of the shared adapter/blocks before calling backward.
+        # Core iterations, last backprop_iterations only. Each step's
+        # caches are restored from the snapshot taken in forward, so
+        # no recomputation is needed.
         d_e = np.zeros(tuple(self._e.shape))
-        for state_in in reversed(self._states[:-1]):
-            self._recompute(lambda s=state_in: self._core_step(s, self._e, self._start_pos))
+        for snapshot in reversed(self._core_snapshots):
+            self._restore_caches(snapshot)
             for i in reversed(range(self.core_layers)):
                 d_state, block_dw, block_db = self.core[i].backward(d_state)
                 _add_grads(dw, f'core.{i}', block_dw)
