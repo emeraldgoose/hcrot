@@ -77,6 +77,68 @@ def build_prompt(rng):
             'level': level, 'length': length, 'name': name}
     return prompt, meta
 
+def stream_to_payload(raw_response: str) -> dict:
+    full_content = []
+    role = "assistant"
+    finish_reason = None
+    meta = {
+        "id": "",
+        "created": 0,
+        "model": "system"
+    }
+
+    for line in raw_response.splitlines():
+        line = line.strip()
+        if not line or line == "data: [DONE]":
+            continue
+
+        if line.startswith("data: "):
+            try:
+                chunk = json.loads(line[6:])
+                
+                # 메타데이터 업데이트 (id, created, model 등)
+                if chunk.get("id"):
+                    meta["id"] = chunk["id"]
+                if chunk.get("created"):
+                    meta["created"] = chunk["created"]
+                if chunk.get("model"):
+                    meta["model"] = chunk["model"]
+
+                choices = chunk.get("choices", [])
+                if choices:
+                    choice = choices[0]
+                    delta = choice.get("delta", {})
+                    
+                    # role 추출
+                    if "role" in delta:
+                        role = delta["role"]
+                    # 텍스트 청크 누적
+                    if "content" in delta and delta["content"] is not None:
+                        full_content.append(delta["content"])
+                    # 종료 사유 추출
+                    if choice.get("finish_reason"):
+                        finish_reason = choice["finish_reason"]
+                        
+            except json.JSONDecodeError:
+                continue
+
+    # 일반 ChatCompletion 응답과 동일한 구조로 조립
+    return {
+        "id": meta["id"],
+        "object": "chat.completion",
+        "created": meta["created"],
+        "model": meta["model"],
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": role,
+                    "content": "".join(full_content)
+                },
+                "finish_reason": finish_reason
+            }
+        ]
+    }
 
 def call_teacher(base_url, model, prompt, api_key, timeout=120):
     """One chat completion against an OpenAI-compatible endpoint."""
@@ -94,15 +156,15 @@ def call_teacher(base_url, model, prompt, api_key, timeout=120):
         headers={'Content-Type': 'application/json',
                  'Authorization': f'Bearer {api_key}'})
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        payload = json.loads(response.read().decode('utf-8'))
+        payload = stream_to_payload(response.read().decode('utf-8'))
     return payload['choices'][0]['message']['content'].strip()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--base-url', default='http://localhost:8080/v1',
+    parser.add_argument('--base-url', default='http://127.0.0.1:1976/v1',
                         help='OpenAI-compatible endpoint base URL')
-    parser.add_argument('--model', default='apple-foundation',
+    parser.add_argument('--model', default='system',
                         help='model name sent to the endpoint')
     parser.add_argument('--api-key', default='local',
                         help='bearer token, if the server checks one')
