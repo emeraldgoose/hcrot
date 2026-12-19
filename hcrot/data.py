@@ -114,7 +114,13 @@ def load_synthetic_texts(path: str) -> List[str]:
             line = line.strip()
             if not line:
                 continue
-            text = json.loads(line).get('text', '').strip()
+            try:
+                record = json.loads(line)
+            except ValueError:
+                # A run killed mid-write can leave a torn final line;
+                # it should not make the whole file unreadable.
+                continue
+            text = record.get('text', '').strip()
             if is_korean_document(text, min_chars=50):
                 texts.append(text)
     return texts

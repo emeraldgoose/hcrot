@@ -22,7 +22,7 @@ import random
 import sys
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 TOPICS = [
     '학교생활', '친구와의 우정', '가족', '음식과 요리', '여행', '동물',
@@ -160,6 +160,59 @@ def call_teacher(base_url, model, prompt, api_key, timeout=120):
     return payload['choices'][0]['message']['content'].strip()
 
 
+def call_teacher_with_retry(base_url, model, prompt, api_key,
+                            attempts=3, timeout=120):
+    """Teacher call that survives transient failures.
+
+    An overnight run issues thousands of requests; one timeout or
+    server hiccup must not end it. Returns None after the last
+    attempt so the caller can skip that prompt and keep going.
+    """
+    for attempt in range(attempts):
+        try:
+            return call_teacher(base_url, model, prompt, api_key,
+                                timeout=timeout)
+        except Exception as error:  # timeout, connection, bad payload
+            if attempt == attempts - 1:
+                print(f'giving up on a prompt after {attempts} attempts: '
+                      f'{error}', flush=True)
+                return None
+            time.sleep(2 * (attempt + 1))
+    return None
+
+
+def count_existing_records(path):
+    """Valid JSONL records already in ``path``, dropping a torn tail.
+
+    If a previous run was killed mid-write, the final line can be a
+    partial JSON record. Appending after it would corrupt both that
+    line and the next one, so the file is truncated back to the last
+    complete record before resuming.
+    """
+    if not os.path.exists(path):
+        return 0
+    with open(path, 'rb') as handle:
+        raw = handle.read()
+    valid_end = 0
+    count = 0
+    for line in raw.splitlines(keepends=True):
+        if not line.strip():
+            valid_end += len(line)
+            continue
+        try:
+            json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            break
+        count += 1
+        valid_end += len(line)
+    if valid_end < len(raw):
+        print(f'dropping {len(raw) - valid_end} torn bytes at the end '
+              f'of {path}', flush=True)
+        with open(path, 'r+b') as handle:
+            handle.truncate(valid_end)
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base-url', default='http://127.0.0.1:1976/v1',
@@ -177,10 +230,7 @@ def main():
     args = parser.parse_args()
 
     os.makedirs(os.path.dirname(args.output) or '.', exist_ok=True)
-    done = 0
-    if os.path.exists(args.output):
-        with open(args.output, encoding='utf-8') as handle:
-            done = sum(1 for _ in handle)
+    done = count_existing_records(args.output)
     if done >= args.count:
         print(f'already have {done} records in {args.output}')
         return
@@ -194,26 +244,42 @@ def main():
 
     def generate(job):
         prompt, meta = job
-        text = call_teacher(args.base_url, args.model, prompt, args.api_key)
+        text = call_teacher_with_retry(
+            args.base_url, args.model, prompt, args.api_key)
         return prompt, meta, text
 
     started = time.time()
     written = 0
+    failed = 0
+    # Write each record as soon as it lands instead of in job order:
+    # with pool.map one slow or failed request would hold back (or
+    # lose) every record completed behind it.
     with open(args.output, 'a', encoding='utf-8') as handle:
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            for prompt, meta, text in pool.map(generate, jobs):
-                if len(text) < 30:
-                    continue
-                handle.write(json.dumps(
-                    {'prompt': prompt, 'text': text, 'meta': meta},
-                    ensure_ascii=False) + '\n')
-                handle.flush()
-                written += 1
-                if written % 50 == 0:
-                    rate = written / (time.time() - started)
-                    print(f'{done + written}/{args.count} records, '
-                          f'{rate:.2f} records/s')
-    print(f'done: {args.output}')
+            futures = [pool.submit(generate, job) for job in jobs]
+            try:
+                for future in as_completed(futures):
+                    prompt, meta, text = future.result()
+                    if text is None or len(text) < 30:
+                        failed += 1
+                        continue
+                    handle.write(json.dumps(
+                        {'prompt': prompt, 'text': text, 'meta': meta},
+                        ensure_ascii=False) + '\n')
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    written += 1
+                    if written % 50 == 0:
+                        rate = written / (time.time() - started)
+                        print(f'{done + written}/{args.count} records, '
+                              f'{rate:.2f} records/s, '
+                              f'{failed} failed', flush=True)
+            except KeyboardInterrupt:
+                pool.shutdown(wait=False, cancel_futures=True)
+                print(f'interrupted: {done + written} records kept in '
+                      f'{args.output}; rerun to resume')
+                return
+    print(f'done: {args.output} ({written} new, {failed} failed)')
 
 
 if __name__ == '__main__':

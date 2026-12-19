@@ -85,3 +85,83 @@ class TestSyntheticData(unittest.TestCase):
             self.assertEqual(total, 1 + len(texts[0]))
             shards = TokenShards(directory)
             self.assertEqual(shards.total_tokens, total)
+
+
+class TestSyntheticGenerationRobustness(unittest.TestCase):
+    """An overnight generation run must survive flaky teacher calls."""
+
+    def test_torn_final_line_is_skipped(self):
+        import json
+
+        from hcrot.data import load_synthetic_texts
+
+        good = {'text': '민준이는 학교에 갔습니다. 친구들과 점심을 먹고 '
+                        '즐겁게 놀았습니다. 집에 돌아와 숙제를 했습니다.'}
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'synthetic.jsonl')
+            with open(path, 'w', encoding='utf-8') as handle:
+                handle.write(json.dumps(good, ensure_ascii=False) + '\n')
+                handle.write('{"text": "잘린 레코드')  # killed mid-write
+            self.assertEqual(len(load_synthetic_texts(path)), 1)
+
+    def test_flaky_teacher_does_not_end_the_run(self):
+        import json
+        import subprocess
+        import sys
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        calls = {'n': 0}
+        lock = threading.Lock()
+
+        class FlakyTeacher(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers['Content-Length'])
+                self.rfile.read(length)
+                with lock:
+                    calls['n'] += 1
+                    n = calls['n']
+                if n % 3 == 1:
+                    # Every third request fails, like a server hiccup.
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                body = json.dumps({'choices': [{'message': {
+                    'content': '민준이는 학교에 갔습니다. 친구들과 '
+                               '점심을 먹고 즐겁게 놀았습니다.'}}]}
+                ).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(('127.0.0.1', 0), FlakyTeacher)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                output = os.path.join(directory, 'synthetic.jsonl')
+                # A torn tail from a previous interrupted run.
+                with open(output, 'w', encoding='utf-8') as handle:
+                    handle.write('{"prompt": "x", "text": "잘린')
+                repo = os.path.join(os.path.dirname(__file__), '..')
+                result = subprocess.run(
+                    [sys.executable,
+                     os.path.join(repo, 'scripts', 'generate_synthetic.py'),
+                     '--base-url',
+                     f'http://127.0.0.1:{server.server_port}/v1',
+                     '--count', '6', '--workers', '2',
+                     '--output', output],
+                    capture_output=True, text=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with open(output, encoding='utf-8') as handle:
+                    records = [json.loads(line) for line in handle
+                               if line.strip()]
+                self.assertEqual(len(records), 6)
+        finally:
+            server.shutdown()
+            server.server_close()
