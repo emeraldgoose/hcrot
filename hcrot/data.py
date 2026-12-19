@@ -97,3 +97,63 @@ class TokenShards:
     def __repr__(self) -> str:
         return (f'TokenShards(shards={len(self.shards)}, '
                 f'total_tokens={self.total_tokens:,})')
+
+
+def load_synthetic_texts(path: str) -> List[str]:
+    """Texts from a synthetic-data JSONL file.
+
+    Reads the output of ``scripts/generate_synthetic.py``: one JSON
+    record per line with a ``text`` field. Short or non-Korean
+    records are dropped with the same filter as web documents.
+    """
+    import json
+
+    texts = []
+    with open(path, encoding='utf-8') as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            text = json.loads(line).get('text', '').strip()
+            if is_korean_document(text, min_chars=50):
+                texts.append(text)
+    return texts
+
+
+def write_token_shards(texts: List[str],
+                       tokenizer,
+                       output_dir: str,
+                       split: str = 'train',
+                       shard_tokens: int = 10_000_000) -> int:
+    """Tokenize texts into uint16 shards; returns the token count.
+
+    Each text is prepended with ``<|begin_text|>`` and concatenated
+    into one stream, matching the pretraining layout that
+    ``TokenShards`` samples from.
+    """
+    begin_id = tokenizer.token_to_id('<|begin_text|>')
+    if begin_id is None:
+        raise ValueError('tokenizer has no <|begin_text|> token')
+    os.makedirs(output_dir, exist_ok=True)
+
+    buffer: List[int] = []
+    shard_index = 0
+    total = 0
+
+    def flush():
+        nonlocal buffer, shard_index
+        if not buffer:
+            return
+        path = os.path.join(output_dir, f'{split}_{shard_index:04d}.bin')
+        np.array(buffer, dtype=np.uint16).tofile(path)
+        shard_index += 1
+        buffer = []
+
+    for text in texts:
+        ids = [begin_id] + tokenizer.encode(text).ids
+        buffer.extend(ids)
+        total += len(ids)
+        if len(buffer) >= shard_tokens:
+            flush()
+    flush()
+    return total
