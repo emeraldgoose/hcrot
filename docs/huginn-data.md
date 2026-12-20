@@ -1,12 +1,12 @@
 # Python으로 Looped Transformer 바닥부터 구현하기[4] (한국어 토크나이저와 데이터 파이프라인)
 
-> 모델이 완성됐으니 이제 학습 데이터를 준비합니다. 이 단계부터는 Jupyter 노트북(`notebooks/huginn.ipynb`)으로 작성하고 학습 머신(Apple Silicon, M4 16GB)에서 실행합니다. 스크립트는 노트북이 호출하는 보조 도구로 레포에 두고, 데이터와 체크포인트는 학습 머신에만 남깁니다.
+> 모델이 완성됐으니 이제 학습 데이터를 준비합니다. 이 단계부터는 Jupyter 노트북(`notebooks/huginn-main.ipynb`)으로 작성하고 학습 머신(Apple Silicon, M4 16GB)에서 실행합니다. 스크립트는 노트북이 호출하는 보조 도구로 레포에 두고, 데이터와 체크포인트는 학습 머신에만 남깁니다.
 
 ## 데이터 선택
 
-주력 데이터는 `HuggingFaceFW/fineweb-2`의 `kor_Hang` 서브셋입니다. 한국어 문서 약 5,816만 개, 약 472억 단어 규모이고 ODC-By 1.0 라이선스입니다. 전체를 내려받지 않고 스트리밍으로 필요한 만큼만 소비합니다.
+주력 데이터는 `HuggingFaceFW/finewiki`의 `ko` 서브셋입니다. 한국어 위키백과 문서 약 58만 개, 2.0GB 규모이고 CC-BY-SA 4.0 라이선스입니다. 전체를 내려받지 않고 스트리밍으로 필요한 만큼만 소비합니다.
 
-웹 크롤 데이터라 쇼핑몰·SEO 스팸성 문서가 섞여 있어, 가벼운 필터를 거칩니다.
+처음에는 FineWeb-2 한국어 웹 크롤을 썼지만, 광고 정책·쇼핑몰 안내 같은 보일러플레이트 문서가 많아 정제된 위키 문서로 교체했습니다. 그래도 가벼운 필터를 거칩니다.
 
 - 문서 길이 100자 미만 제외
 - 알파벳 문자 중 한글 음절 비율 0.4 미만 제외
@@ -58,7 +58,7 @@ python scripts/train_tokenizer.py --output data/tokenizer.json
 ```bash
 python scripts/prepare_data.py \
     --tokenizer data/tokenizer.json \
-    --output-dir data/fineweb2-ko \
+    --output-dir data/finewiki-ko \
     --max-tokens 100_000_000
 ```
 
@@ -114,7 +114,7 @@ forward + cross-entropy + backward(recompute, truncated) + AdamW 전체 스텝�
 
 ## Reference
 
-- [FineWeb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2)
+- [FineWiki](https://huggingface.co/datasets/HuggingFaceFW/finewiki)
 - [Scaling up Test-Time Compute with Latent Reasoning: A Recurrent Depth Approach](https://arxiv.org/abs/2502.05171)
 
 ---

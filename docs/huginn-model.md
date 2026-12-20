@@ -207,7 +207,7 @@ OK
 모델이 완성됐으니 다음은 학습 파이프라인입니다.
 
 - 한국어 BPE 토크나이저 학습 (SFT 특수 토큰 예약)
-- FineWeb-2 한국어 스트리밍, 필터링, memmap 샤드 저장
+- FineWiki 한국어 스트리밍, 필터링, memmap 샤드 저장
 - 학습 루프: $r$ 샘플링, truncated backward, 체크포인트
 - 맥 GPU에서 MLX 처리량 측정 후 토큰 예산 결정
 

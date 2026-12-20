@@ -1,6 +1,6 @@
-"""Train a byte-level BPE tokenizer on a Korean FineWeb-2 sample.
+"""Train a byte-level BPE tokenizer on a Korean FineWiki sample.
 
-Streams documents from HuggingFaceFW/fineweb-2 (kor_Hang), filters
+Streams documents from HuggingFaceFW/finewiki (ko), filters
 them, and trains a 16,384-token byte-level BPE tokenizer with the
 SFT special tokens reserved. Run on the training machine:
 
@@ -20,11 +20,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from hcrot.data import SPECIAL_TOKENS, is_korean_document
 
 
-def stream_fineweb(max_docs: int, min_chars: int, min_hangul_ratio: float):
+def stream_finewiki(max_docs: int, min_chars: int, min_hangul_ratio: float):
     from datasets import load_dataset
 
     dataset = load_dataset(
-        'HuggingFaceFW/fineweb-2', name='kor_Hang',
+        'HuggingFaceFW/finewiki', name='ko',
         split='train', streaming=True)
     kept = 0
     for row in dataset:
@@ -81,13 +81,13 @@ def main() -> None:
     parser.add_argument('--min-chars', type=int, default=100)
     parser.add_argument('--min-hangul-ratio', type=float, default=0.4)
     parser.add_argument('--input-text', default=None,
-                        help='train from a local text file instead of FineWeb-2')
+                        help='train from a local text file instead of FineWiki')
     args = parser.parse_args()
 
     if args.input_text:
         texts = stream_text_file(args.input_text)
     else:
-        texts = stream_fineweb(args.max_docs, args.min_chars,
+        texts = stream_finewiki(args.max_docs, args.min_chars,
                                args.min_hangul_ratio)
     train(texts, args.vocab_size, args.output)
 

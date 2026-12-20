@@ -1,4 +1,4 @@
-"""Tokenize Korean FineWeb-2 into uint16 memmap shards.
+"""Tokenize Korean FineWiki into uint16 memmap shards.
 
 Streams documents, filters them, prepends <|begin_text|> to each,
 and writes raw uint16 token shards (train_00000.bin, ...) plus a
@@ -7,7 +7,7 @@ Nothing is downloaded in full; streaming stops at --max-tokens.
 
     python scripts/prepare_data.py \
         --tokenizer data/tokenizer.json \
-        --output-dir data/fineweb2-ko \
+        --output-dir data/finewiki-ko \
         --max-tokens 100_000_000
 
 100M tokens is about 200 MB on disk. Use --input-text for a local
@@ -25,7 +25,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from hcrot.data import is_korean_document
-from scripts.train_tokenizer import stream_fineweb, stream_text_file
+from scripts.train_tokenizer import stream_finewiki, stream_text_file
 
 
 class ShardWriter:
@@ -66,7 +66,7 @@ class ShardWriter:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tokenizer', default='data/tokenizer.json')
-    parser.add_argument('--output-dir', default='data/fineweb2-ko')
+    parser.add_argument('--output-dir', default='data/finewiki-ko')
     parser.add_argument('--max-tokens', type=int, default=100_000_000,
                         help='total tokens to write, including validation')
     parser.add_argument('--val-tokens', type=int, default=1_000_000)
@@ -90,7 +90,7 @@ def main() -> None:
         texts = stream_text_file(args.input_text)
     else:
         # No document cap; the token budget stops the stream.
-        texts = stream_fineweb(
+        texts = stream_finewiki(
             max_docs=10 ** 12, min_chars=args.min_chars,
             min_hangul_ratio=args.min_hangul_ratio)
 
@@ -113,7 +113,7 @@ def main() -> None:
             documents += 1
         batch.clear()
 
-    for text in texts:  # stream_fineweb already applies the filter
+    for text in texts:  # stream_finewiki already applies the filter
         batch.append(text)
         if len(batch) >= 1000:
             flush_batch()
@@ -135,7 +135,7 @@ def main() -> None:
         'val_tokens': val_writer.total_tokens,
         'min_chars': args.min_chars,
         'min_hangul_ratio': args.min_hangul_ratio,
-        'source': args.input_text or 'HuggingFaceFW/fineweb-2 kor_Hang',
+        'source': args.input_text or 'HuggingFaceFW/finewiki ko',
     }
     with open(os.path.join(args.output_dir, 'metadata.json'), 'w') as f:
         json.dump(metadata, f, indent=2, ensure_ascii=False)
