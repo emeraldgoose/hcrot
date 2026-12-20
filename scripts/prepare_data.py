@@ -67,8 +67,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tokenizer', default='data/tokenizer.json')
     parser.add_argument('--output-dir', default='data/finewiki-ko')
-    parser.add_argument('--max-tokens', type=int, default=100_000_000,
-                        help='total tokens to write, including validation')
+    parser.add_argument('--max-tokens', type=int, default=0,
+                        help='total tokens to write (0 = all documents)')
     parser.add_argument('--val-tokens', type=int, default=1_000_000)
     parser.add_argument('--shard-tokens', type=int, default=10_000_000)
     parser.add_argument('--min-chars', type=int, default=100)
