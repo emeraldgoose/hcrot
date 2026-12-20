@@ -6,7 +6,8 @@ import unittest
 
 import numpy as np
 
-from hcrot.data import TokenShards, hangul_ratio, is_korean_document
+from hcrot.data import (TokenShards, assert_shards_match_budget,
+                        hangul_ratio, is_korean_document)
 
 
 class TestKoreanFilter(unittest.TestCase):
@@ -44,6 +45,40 @@ class TestTokenShards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(FileNotFoundError):
                 TokenShards(directory)
+
+
+class TestShardBudget(unittest.TestCase):
+    def _write_metadata(self, directory, metadata):
+        import json
+        with open(os.path.join(directory, 'metadata.json'), 'w') as handle:
+            json.dump(metadata, handle)
+
+    def test_full_corpus_request_rejects_capped_shards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_metadata(directory, {'max_tokens': 100_000_000})
+            with self.assertRaises(RuntimeError):
+                assert_shards_match_budget(directory, 0)
+
+    def test_full_corpus_request_rejects_legacy_shards(self):
+        # Shards prepared before the budget was recorded cannot prove
+        # they are uncapped.
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_metadata(directory, {'train_tokens': 99_000_000})
+            with self.assertRaises(RuntimeError):
+                assert_shards_match_budget(directory, 0)
+
+    def test_matching_and_uncapped_shards_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_metadata(directory, {'max_tokens': 0})
+            assert_shards_match_budget(directory, 0)
+            assert_shards_match_budget(directory, 100_000_000)
+            self._write_metadata(directory, {'max_tokens': 200_000})
+            assert_shards_match_budget(directory, 200_000)
+
+    def test_missing_metadata_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(RuntimeError):
+                assert_shards_match_budget(directory, 0)
 
 
 if __name__ == '__main__':

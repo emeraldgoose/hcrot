@@ -99,6 +99,32 @@ class TokenShards:
                 f'total_tokens={self.total_tokens:,})')
 
 
+def assert_shards_match_budget(directory: str, max_tokens: int) -> None:
+    """Fail if existing shards were prepared with another token budget.
+
+    ``max_tokens=0`` means the full corpus. Shards prepared before the
+    budget was recorded in metadata.json have no ``max_tokens`` field,
+    so they cannot prove they are uncapped and are rejected too.
+    """
+    import json
+
+    metadata_path = os.path.join(directory, 'metadata.json')
+    if not os.path.exists(metadata_path):
+        raise RuntimeError(
+            f'{directory}에 metadata.json이 없습니다. '
+            '준비하다 중단된 샤드일 수 있으니 폴더를 지우고 다시 실행하세요.')
+    with open(metadata_path, encoding='utf-8') as handle:
+        metadata = json.load(handle)
+    prepared = metadata.get('max_tokens')
+    # An uncapped corpus also satisfies any capped request.
+    if prepared == 0 or prepared == max_tokens:
+        return
+    raise RuntimeError(
+        f'기존 샤드는 max_tokens={prepared}로 준비됐지만 '
+        f'현재 설정은 max_tokens={max_tokens}입니다. '
+        f'{directory} 폴더를 지우고 다시 실행하면 새 설정으로 준비합니다.')
+
+
 def load_synthetic_texts(path: str) -> List[str]:
     """Texts from a synthetic-data JSONL file.
 

@@ -131,6 +131,8 @@ def main() -> None:
         'tokenizer': os.path.abspath(args.tokenizer),
         'vocab_size': tokenizer.get_vocab_size(),
         'documents': documents,
+        'max_tokens': args.max_tokens,
+        'val_tokens_requested': args.val_tokens,
         'train_tokens': train_writer.total_tokens,
         'val_tokens': val_writer.total_tokens,
         'min_chars': args.min_chars,
