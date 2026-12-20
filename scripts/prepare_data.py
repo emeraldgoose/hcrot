@@ -8,7 +8,7 @@ Nothing is downloaded in full; streaming stops at --max-tokens.
     python scripts/prepare_data.py \
         --tokenizer data/tokenizer.json \
         --output-dir data/finewiki-ko \
-        --max-tokens 100_000_000
+        --max-tokens 0
 
 100M tokens is about 200 MB on disk. Use --input-text for a local
 text file (one document per line) smoke test.
@@ -121,7 +121,7 @@ def main() -> None:
             elapsed = time.time() - started
             print(f'{documents:,} docs, {total:,} tokens, '
                   f'{total / max(elapsed, 1e-9):,.0f} tokens/s', flush=True)
-            if total >= args.max_tokens:
+            if args.max_tokens and total >= args.max_tokens:
                 break
     flush_batch()
     val_writer.close()
