@@ -41,6 +41,40 @@ class TestTokenShards(unittest.TestCase):
             self.assertTrue(np.all(targets[:, :-1] == inputs[:, 1:]))
             self.assertTrue(np.all(targets[:, -1] == inputs[:, -1] + 1))
 
+    def test_epoch_batch_covers_every_token_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # Two shards of 1000 tokens; seq_len 16 gives 62 blocks
+            # per shard ((1000 - 1) // 16), 124 blocks per epoch.
+            np.arange(1000, dtype=np.uint16).tofile(
+                os.path.join(directory, 'train_00000.bin'))
+            (np.arange(1000, dtype=np.uint16) + 1000).tofile(
+                os.path.join(directory, 'train_00001.bin'))
+            shards = TokenShards(directory)
+            seen = []
+            for _ in range(31):  # 31 batches * 4 = 124 blocks
+                inputs, targets = shards.get_epoch_batch(4, 16)
+                self.assertTrue(np.all(targets[:, :-1] == inputs[:, 1:]))
+                seen.extend(inputs.ravel().tolist())
+            # Every covered token appears exactly once: no repeats,
+            # and only the <seq_len tail of each shard is missing.
+            self.assertEqual(len(seen), len(set(seen)))
+            expected = (set(range(62 * 16))
+                        | set(range(1000, 1000 + 62 * 16)))
+            self.assertEqual(set(seen), expected)
+
+    def test_epoch_seek_resumes_exactly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            np.arange(5000, dtype=np.uint16).tofile(
+                os.path.join(directory, 'train_00000.bin'))
+            reference = TokenShards(directory)
+            batches = [reference.get_epoch_batch(4, 16)
+                       for _ in range(10)]
+            resumed = TokenShards(directory)
+            resumed.seek_epoch(blocks_consumed=6 * 4, seq_len=16)
+            for expected_inputs, _ in batches[6:]:
+                inputs, _ = resumed.get_epoch_batch(4, 16)
+                self.assertTrue(np.array_equal(inputs, expected_inputs))
+
     def test_missing_shards(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(FileNotFoundError):

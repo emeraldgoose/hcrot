@@ -67,6 +67,12 @@ class TokenShards:
         self.shards = [np.memmap(path, dtype=np.uint16, mode='r') for path in paths]
         self.lengths = [len(shard) for shard in self.shards]
         self.total_tokens = sum(self.lengths)
+        # Epoch-sampling state, built lazily by get_epoch_batch.
+        self._epoch_seq_len = None
+        self._epoch_index = 0
+        self._epoch_cursor = 0
+        self._epoch_perm = None
+        self._epoch_block_counts = None
 
     def get_batch(self,
                   batch_size: int,
@@ -90,6 +96,79 @@ class TokenShards:
             shard = self.shards[shard_id]
             start = rng.integers(0, len(shard) - seq_len)
             window = np.asarray(shard[start:start + seq_len + 1], dtype=np.int64)
+            inputs[row] = window[:-1]
+            targets[row] = window[1:]
+        return inputs, targets
+
+    # -- epoch sampling -------------------------------------------------
+    # get_batch samples windows with replacement, so one pass worth of
+    # steps only covers about 1 - 1/e (~63%) of the tokens; the rest
+    # never appear while others repeat. Epoch sampling instead cuts
+    # each shard into non-overlapping blocks and walks a shuffled
+    # permutation of them, so every token is an input exactly once
+    # per epoch (except a <seq_len tail per shard). The permutation
+    # is a deterministic function of the epoch index, so a resumed
+    # run only needs seek_epoch(blocks already consumed) to continue
+    # exactly where it stopped.
+
+    def _build_epoch(self, seq_len: int) -> None:
+        # A block starting at k*seq_len needs one extra token for the
+        # shifted target, so the last usable start is len-seq_len-1.
+        self._epoch_block_counts = [
+            max(0, (length - 1) // seq_len) for length in self.lengths]
+        total_blocks = sum(self._epoch_block_counts)
+        if total_blocks == 0:
+            raise ValueError('shards too small for one epoch block')
+        rng = np.random.default_rng(20261221 + self._epoch_index)
+        self._epoch_perm = rng.permutation(total_blocks)
+        self._epoch_seq_len = seq_len
+
+    def seek_epoch(self, blocks_consumed: int, seq_len: int) -> None:
+        """Position epoch sampling after ``blocks_consumed`` blocks."""
+        if blocks_consumed < 0:
+            raise ValueError('blocks_consumed must be non-negative')
+        self._epoch_index = 0
+        self._epoch_cursor = 0
+        self._build_epoch(seq_len)
+        blocks_per_epoch = len(self._epoch_perm)
+        self._epoch_index = blocks_consumed // blocks_per_epoch
+        self._epoch_cursor = blocks_consumed % blocks_per_epoch
+        if self._epoch_index:
+            self._build_epoch(seq_len)
+
+    def get_epoch_batch(self, batch_size: int, seq_len: int
+                        ) -> Tuple[np.ndarray, np.ndarray]:
+        """Next shuffled non-overlapping blocks, reshuffling per epoch."""
+        if self._epoch_perm is None or self._epoch_seq_len != seq_len:
+            self._epoch_index = 0
+            self._epoch_cursor = 0
+            self._build_epoch(seq_len)
+        block_ids = []
+        while len(block_ids) < batch_size:
+            take = min(batch_size - len(block_ids),
+                       len(self._epoch_perm) - self._epoch_cursor)
+            block_ids.extend(
+                self._epoch_perm[self._epoch_cursor:
+                                 self._epoch_cursor + take].tolist())
+            self._epoch_cursor += take
+            if self._epoch_cursor == len(self._epoch_perm):
+                self._epoch_index += 1
+                self._epoch_cursor = 0
+                self._build_epoch(seq_len)
+        # Map each global block id to (shard, start) via cumulative
+        # per-shard block counts.
+        boundaries = np.cumsum(self._epoch_block_counts)
+        inputs = np.empty((batch_size, seq_len), dtype=np.int64)
+        targets = np.empty((batch_size, seq_len), dtype=np.int64)
+        for row, block_id in enumerate(block_ids):
+            shard_id = int(np.searchsorted(boundaries, block_id,
+                                           side='right'))
+            offset = block_id - (boundaries[shard_id - 1]
+                                 if shard_id else 0)
+            start = int(offset) * seq_len
+            window = np.asarray(
+                self.shards[shard_id][start:start + seq_len + 1],
+                dtype=np.int64)
             inputs[row] = window[:-1]
             targets[row] = window[1:]
         return inputs, targets
