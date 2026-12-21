@@ -90,6 +90,18 @@ head로 나누는 과정은 차원 변환만 주의하면 됩니다. `(bsz, seq,
         return self.out_proj(attn_output)
 ```
 
+## Exclusive Self Attention (XSA)
+
+FineWiki 전체 데이터로 처음부터 다시 학습하게 되면서, Apple의 XSA(Zhai, 2026)를 적용했습니다. 어텐션 출력 $y_i$는 자기 토큰의 value 벡터 $v_i$와 코사인 유사도가 높게 나오는 경향(attention similarity bias)이 있는데, 이는 잔차 연결과 FFN이 이미 처리하는 정보를 어텐션이 중복 인코딩하는 낭비입니다. XSA는 헤드 출력에서 $v_i$ 방향 성분을 제거합니다.
+
+$$z_i = y_i - \frac{\langle y_i, v_i \rangle}{\|v_i\|^2} v_i$$
+
+역전파는 $a = \langle y, v \rangle / \|v\|^2$로 두면 다음과 같습니다.
+
+$$dy = dz - \frac{\langle dz, v \rangle}{\|v\|^2} v, \qquad dv = -a\,dz - \frac{\langle dz, v \rangle}{\|v\|^2}(y - 2av)$$
+
+수치 기울기 검사에서 입력 기울기 최대 오차 $4.4 \times 10^{-10}$, 출력과 $v_i$의 직교성 오차 $1.9 \times 10^{-16}$을 확인했고, PyTorch 오라클과 MLX 패리티(최대 오차 $1.1 \times 10^{-6}$)도 통과했습니다. `exclusive=False`로 끄면 표준 어텐션으로 돌아갑니다.
+
 여기서 한 가지 주의할 점이 있습니다. 기존 `Softmax` 모듈은 수치 안정성을 위해 모든 원소에 $\epsilon = 10^{-8}$을 더합니다. 그런데 마스킹된 위치는 $\exp(-\infty) = 0$이어야 하는데 $\epsilon$이 더해지면 미래 위치에 $10^{-8}$ 수준의 가중치가 새어 나갑니다. 실제로 마지막 토큰을 바꿨을 때 이전 위치 출력이 $5 \times 10^{-8}$만큼 변하는 것을 확인했습니다. 그래서 attention 내부에서는 epsilon 없는 softmax를 직접 계산하고, 마스킹된 위치의 $\exp$ 값을 명시적으로 0으로 만들었습니다. 이제 causal mask 가중치는 정확히 0입니다.
 
 ### Backward

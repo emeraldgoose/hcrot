@@ -193,6 +193,9 @@ def attention_torch(x_t, params_t, num_heads, start_pos=0):
     k = rope_torch(split(x_t @ params_t['k_proj.weight'] + params_t['k_proj.bias']), start_pos)
     v = split(x_t @ params_t['v_proj.weight'])
     attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+    # Exclusive self attention: remove the component along self value.
+    coeff = (attn * v).sum(-1, keepdim=True) / (v * v).sum(-1, keepdim=True).clamp(min=1e-20)
+    attn = attn - coeff * v
     merged = attn.transpose(1, 2).reshape(bsz, seq, embed_dim)
     return merged @ params_t['out_proj.weight']
 

@@ -21,13 +21,20 @@ class CausalSelfAttention(Module):
     output projections do not. RoPE is applied to queries and keys
     after splitting into heads. There is no dropout, which keeps the
     recurrent core deterministic under recompute-based backprop.
+
+    With ``exclusive=True`` (default) this is exclusive self
+    attention (XSA, Zhai 2026): each head output has its component
+    along the token's own value vector removed,
+    ``z = y - <y, v> / ||v||^2 * v``, so attention carries only
+    contextual information orthogonal to the self value.
     """
 
     def __init__(self,
                  embed_dim: int,
                  num_heads: int,
                  max_seq_len: Optional[int] = None,
-                 rope_base: float = 50000.0
+                 rope_base: float = 50000.0,
+                 exclusive: bool = True
         ) -> None:
         super().__init__()
         if embed_dim % num_heads != 0:
@@ -46,6 +53,7 @@ class CausalSelfAttention(Module):
         self.q_proj.bias = Parameter(np.zeros((1, embed_dim)))
         self.k_proj.bias = Parameter(np.zeros((1, embed_dim)))
 
+        self.exclusive = exclusive
         self.rope = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len, base=rope_base)
         self.scale = 1 / math.sqrt(self.head_dim)
 
@@ -96,7 +104,13 @@ class CausalSelfAttention(Module):
         exp_scores = masked_fill(exp_scores, mask, 0.0)
         self.attn_weight = exp_scores / np.sum(exp_scores, axis=-1, keepdims=True)
 
-        attn_output = self._merge_heads(self.attn_weight @ self.v)
+        head_output = self.attn_weight @ self.v
+        if self.exclusive:
+            # Remove the component along each token's own value vector.
+            coeff = np.sum(head_output * self.v, axis=-1, keepdims=True) / np.maximum(
+                np.sum(self.v * self.v, axis=-1, keepdims=True), 1e-20)
+            head_output = head_output - coeff * self.v
+        attn_output = self._merge_heads(head_output)
         return self.out_proj(attn_output)
 
     def backward(self, dz: NDArray) -> Tuple[NDArray, Dict[str, NDArray], Dict[str, NDArray]]:
@@ -106,9 +120,22 @@ class CausalSelfAttention(Module):
         dw['out_proj.weight'] = out_dw
         d_attn = self._split_heads(d_attn_output)
 
+        d_v_xsa = 0
+        if self.exclusive:
+            # z = y - a v with a = <y, v> / ||v||^2. Given dz:
+            #   dy = dz - <dz, v> v / ||v||^2
+            #   dv = -a dz - <dz, v> (y - 2 a v) / ||v||^2
+            y = self.attn_weight @ self.v
+            v_sq = np.maximum(
+                np.sum(self.v * self.v, axis=-1, keepdims=True), 1e-20)
+            a = np.sum(y * self.v, axis=-1, keepdims=True) / v_sq
+            dz_v = np.sum(d_attn * self.v, axis=-1, keepdims=True)
+            d_v_xsa = -a * d_attn - dz_v * (y - 2 * a * self.v) / v_sq
+            d_attn = d_attn - dz_v * self.v / v_sq
+
         # attn_output = attn_weight @ v
         d_attn_weight = d_attn @ self.v.swapaxes(-1, -2)
-        d_v = self.attn_weight.swapaxes(-1, -2) @ d_attn
+        d_v = self.attn_weight.swapaxes(-1, -2) @ d_attn + d_v_xsa
 
         # Softmax Jacobian-vector product. Masked positions have weight
         # exactly 0, so their gradient is zero as well.
@@ -153,14 +180,16 @@ class SandwichBlock(Module):
                  num_heads: int,
                  hidden_dim: Optional[int] = None,
                  max_seq_len: Optional[int] = None,
-                 rope_base: float = 50000.0
+                 rope_base: float = 50000.0,
+                 exclusive: bool = True
         ) -> None:
         super().__init__()
         self.embed_dim = embed_dim
         self.num_heads = num_heads
         self.norm1 = RMSNorm(embed_dim)
         self.attn = CausalSelfAttention(
-            embed_dim, num_heads, max_seq_len=max_seq_len, rope_base=rope_base)
+            embed_dim, num_heads, max_seq_len=max_seq_len, rope_base=rope_base,
+            exclusive=exclusive)
         self.norm2 = RMSNorm(embed_dim)
         self.norm3 = RMSNorm(embed_dim)
         self.mlp = SwiGLU(embed_dim, hidden_dim=hidden_dim)
@@ -250,7 +279,8 @@ class Huginn(Module):
                  max_seq_len: Optional[int] = None,
                  rope_base: float = 50000.0,
                  mean_iterations: int = 4,
-                 backprop_iterations: int = 8
+                 backprop_iterations: int = 8,
+                 exclusive: bool = True
         ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
@@ -266,7 +296,8 @@ class Huginn(Module):
         def make_blocks(count: int) -> ModuleList:
             return ModuleList([
                 SandwichBlock(embed_dim, num_heads, hidden_dim=hidden_dim,
-                              max_seq_len=max_seq_len, rope_base=rope_base)
+                              max_seq_len=max_seq_len, rope_base=rope_base,
+                              exclusive=exclusive)
                 for _ in range(count)
             ])
 
