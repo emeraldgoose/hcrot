@@ -9,8 +9,8 @@ from .module import Module, Sequential, ModuleList, Parameter, ModuleDict
 from .norm import LayerNorm, GroupNorm, RMSNorm
 from .rope import RotaryEmbedding
 from .mlp import SwiGLU
-from .huginn import CausalSelfAttention, SandwichBlock, Huginn
-from .recurloop import FeedbackGate, RecurBlock, Recurloop, StreamMixer, passes_for_step
+from .looped import CausalSelfAttention, SandwichBlock, Huginn
+from .looped import FeedbackGate, RecurBlock, Recurloop, StreamMixer, passes_for_step
 from .diffusion import ResidualBlock, Attention, Upsample, UNetModel
 from .diffusion_scheduler import DDPMScheduler, FlowMatchEulerDiscreteScheduler
 from .gpt import GPTEmbedding, GPTBlock

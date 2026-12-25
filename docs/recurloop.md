@@ -110,7 +110,7 @@ T4 x2의 fp16 peak는 합쳐 약 130 TFLOPS입니다. T4는 Turing이라 bf16 �
 
 ## 코드
 
-- `hcrot/layers/recurloop.py` — hcrot 모델(수동 backward, 생성)
+- `hcrot/layers/looped.py` — hcrot 모델(수동 backward, 생성)
 - `torch_impl/model.py`, `torch_impl/data.py`, `torch_impl/train.py`, `torch_impl/convert.py`
 - `scripts/train_recurloop.py` — 데이터 준비 + 학습 CLI(스모크 포함)
 - `notebooks/recurloop-kaggle.ipynb` — Kaggle 학습

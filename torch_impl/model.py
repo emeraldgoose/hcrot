@@ -1,7 +1,7 @@
 """PyTorch mirror of hcrot's Recurloop model for GPU training.
 
 The architecture, parameter names, and math match
-``hcrot/layers/recurloop.py`` exactly; only the Linear weight layout
+``hcrot/layers/looped.py`` exactly; only the Linear weight layout
 differs (PyTorch ``nn.Linear`` stores ``(out, in)``, hcrot stores
 ``(in, out)``). ``torch_impl/convert.py`` transposes on export and a
 test verifies logit equivalence between the two implementations.

@@ -288,7 +288,7 @@ OK
 ## 코드
 
 - https://github.com/emeraldgoose/hcrot (`feat/huginn-foundation` 브랜치)
-- `hcrot/layers/huginn.py`
+- `hcrot/layers/looped.py`
 - `tests/test_huginn_block.py`, `tests/test_huginn_torch_oracle.py`
 
 ## Reference
