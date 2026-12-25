@@ -57,13 +57,20 @@ def main() -> None:
     parser.add_argument('--data-dir', default='data/elice-ko')
     parser.add_argument('--output-dir', default='checkpoints/recurloop-ko')
     parser.add_argument('--max-steps', type=int, default=30_000)
-    parser.add_argument('--batch-size', type=int, default=32)
-    parser.add_argument('--grad-accum', type=int, default=1)
+    parser.add_argument('--batch-size', type=int, default=16,
+                        help='per GPU (32 OOMs on Kaggle T4 16GB)')
+    parser.add_argument('--grad-accum', type=int, default=2)
     parser.add_argument('--seq-len', type=int, default=512)
     parser.add_argument('--lr', type=float, default=6e-4)
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--no-compile', action='store_true',
                         help='disable torch.compile')
+    parser.add_argument('--compile-mode', default='default',
+                        choices=['default', 'reduce-overhead',
+                                 'max-autotune'],
+                        help='torch.compile mode; reduce-overhead '
+                             'uses CUDA graphs (benchmark first: '
+                             'DDP interaction can be fragile)')
     parser.add_argument('--gradient-checkpointing',
                         action=argparse.BooleanOptionalAction, default=True,
                         help='recompute block activations in backward '
@@ -112,6 +119,7 @@ def main() -> None:
         grad_accum=args.grad_accum,
         max_steps=args.benchmark_steps if benchmark else args.max_steps,
         lr=args.lr, compile=not args.no_compile,
+        compile_mode=args.compile_mode,
         log_every=5 if benchmark else 50,
         eval_every=10 ** 9 if benchmark else 500,
         save_every=10 ** 9 if benchmark else 500)

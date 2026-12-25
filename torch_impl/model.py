@@ -211,20 +211,41 @@ class StreamMixer(nn.Module):
             z @ self.dynamic_alpha_fn)
         b = self.static_beta + self.dynamic_beta_scale * torch.tanh(
             z @ self.dynamic_beta_fn)
-        return a, b
+        # Match the stream dtype: fp32 coefficients would promote
+        # every routed stream tensor to fp32 under AMP.
+        return a.to(h.dtype), b.to(h.dtype)
+
+    def route(self, h):
+        """Split streams into (sublayer input, residual, beta).
+
+        Algebraically y = a^T h with a of shape (..., 2, 3), but
+        written as multiply-adds over the two streams: the batched
+        (3, 2) @ (2, D) matmul is a tiny-matrix kernel over the
+        full (bsz, seq) grid and materializes a (..., 3, D) tensor.
+        Returning the pieces also avoids stashing tensors on the
+        module, which breaks torch.compile graph capture.
+        """
+        a, b = self.coefficients(h)
+        h0, h1 = h[..., 0, :], h[..., 1, :]
+        u = a[..., 0, 0, None] * h0 + a[..., 1, 0, None] * h1
+        residual = torch.stack([
+            a[..., 0, 1, None] * h0 + a[..., 1, 1, None] * h1,
+            a[..., 0, 2, None] * h0 + a[..., 1, 2, None] * h1,
+        ], dim=-2)
+        return u, residual, b
+
+    @staticmethod
+    def combine(residual, beta, y):
+        return residual + beta[..., :, None] * y[..., None, :]
 
     def forward_pre(self, h):
-        # Cache coefficients: forward_post needs the same router
-        # output for the same h, so compute it once per sublayer.
-        a, b = self.coefficients(h)
-        self._cached_beta = b
-        y = a.transpose(-1, -2) @ h
-        self._residual = y[..., 1:, :]
-        return y[..., 0, :]
+        # Compatibility wrapper; RecurBlock uses route()/combine()
+        # directly so no tensors are stashed on the module.
+        u, self._residual, self._cached_beta = self.route(h)
+        return u
 
     def forward_post(self, h, y):
-        b = self._cached_beta
-        return self._residual + b[..., :, None] * y[..., None, :]
+        return self.combine(self._residual, self._cached_beta, y)
 
 
 class FeedbackGate(nn.Module):
@@ -249,7 +270,7 @@ class FeedbackGate(nn.Module):
             e.float().pow(2).mean(-1, keepdim=True) + self.eps).to(e.dtype)
         a = scale * normed
         if mask is not None:
-            a = a * mask
+            a = a * mask.to(a.dtype)
         return a
 
 
@@ -265,10 +286,23 @@ class Injection(nn.Module):
         self.B = nn.Parameter(torch.randn(embed_dim, embed_dim)
                               * math.sqrt(2 / (5 * embed_dim)))
 
-    def forward(self, x, p):
+    def prepare(self, p):
+        """Injection term dt * (p @ B^T), constant across iterations.
+
+        p is the same prelude output at every core iteration, so
+        computing this (bsz, seq, 2, D) @ (D, D) matmul once per
+        pass instead of core_iterations times removes 7 of 8 such
+        GEMMs at T=8. Gradients accumulate identically.
+        """
+        dt = F.softplus(self.dt_bias).to(p.dtype)
+        return dt * (p @ self.B.T)
+
+    def forward(self, x, p=None, term=None):
+        if term is None:
+            term = self.prepare(p)
         dt = F.softplus(self.dt_bias)
-        return x * torch.exp(-dt * torch.exp(self.A_log)) \
-            + dt * (p @ self.B.T)
+        decay = torch.exp(-dt * torch.exp(self.A_log)).to(x.dtype)
+        return x * decay + term.to(x.dtype)
 
 
 class RecurBlock(nn.Module):
@@ -285,12 +319,12 @@ class RecurBlock(nn.Module):
         self.mixer_mlp = StreamMixer(dim)
 
     def forward(self, h):
-        u = self.mixer_attn.forward_pre(h)
+        u, residual, beta = self.mixer_attn.route(h)
         y = self.attn(self.norm1(u))
-        h = self.mixer_attn.forward_post(h, y)
-        u = self.mixer_mlp.forward_pre(h)
+        h = self.mixer_attn.combine(residual, beta, y)
+        u, residual, beta = self.mixer_mlp.route(h)
         y = self.mlp(self.norm2(u))
-        h = self.mixer_mlp.forward_post(h, y)
+        h = self.mixer_mlp.combine(residual, beta, y)
         return h
 
 
@@ -359,6 +393,7 @@ class Recurloop(nn.Module):
             return checkpoint(block, x, use_reentrant=False)
         return block(x)
 
+    @torch.compiler.disable
     def sample_initial_state(self, shape, generator=None, device=None):
         """One pass of core initial state, shape (bsz, seq, D)."""
         std = math.sqrt(2 / (5 * self.config.embed_dim))
@@ -369,6 +404,7 @@ class Recurloop(nn.Module):
                 generator=generator)
         return state
 
+    @torch.compiler.disable
     def _initial_state_for_pass(self, shape, pass_index, update, rank,
                                 initial_states, device):
         if initial_states is not None:
@@ -403,6 +439,14 @@ class Recurloop(nn.Module):
                   compute_logits=True):
         cfg = self.config
         e = self.token_embedding(tokens) * self.embedding_scale
+        if torch.is_autocast_enabled():
+            # Keep the residual streams in the AMP dtype. The
+            # embedding output is fp32, and without this cast every
+            # stream elementwise op (mixer routing, injection,
+            # residual adds over (bsz, seq, 2, D)) runs in fp32.
+            # Precision-only change under autocast; the fp32 path
+            # used by the hcrot equivalence tests is untouched.
+            e = e.to(torch.get_autocast_dtype('cuda'))
         if prev_h is None:
             # Pass 1 skips feedback entirely (second stream = e).
             a = torch.zeros_like(e)
@@ -416,16 +460,19 @@ class Recurloop(nn.Module):
         for block in self.prelude:
             x = self._maybe_checkpoint(block, x)
         p = self.ln_prelude(x)
+        injection_term = self.injection.prepare(p)
         # Core loop from the random initial state, replicated to both
         # streams; prelude information enters only via injection.
         h = torch.stack([initial_state, initial_state], dim=2)
+        if torch.is_autocast_enabled():
+            h = h.to(torch.get_autocast_dtype('cuda'))
         first_kept = max(0, cfg.core_iterations - cfg.backprop_iterations)
         for iteration in range(cfg.core_iterations):
             if iteration == first_kept and first_kept > 0:
                 # Truncated backprop: detach the boundary state. The
                 # injection path still carries gradients to Prelude.
                 h = h.detach()
-            h = self.injection(h, p)
+            h = self.injection(h, term=injection_term)
             for block in self.core:
                 h = self._maybe_checkpoint(block, h)
         y = self.readout(h)

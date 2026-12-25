@@ -10,6 +10,7 @@ Loss is computed from pass 2 onward under the periodic 7:1
 multi-pass schedule (K=2, K=3 every eighth step).
 """
 
+import contextlib
 import hashlib
 import json
 import math
@@ -31,8 +32,8 @@ class TrainConfig:
     data_dir: str = 'data/elice-ko'
     output_dir: str = 'checkpoints/recurloop-ko'
     seq_len: int = 512
-    batch_size: int = 32          # per GPU
-    grad_accum: int = 1           # effective batch 32*1*2 GPUs = 64
+    batch_size: int = 16          # per GPU (32 OOMs on T4 16GB)
+    grad_accum: int = 2           # effective batch 16*2*2 GPUs = 64
     max_steps: int = 30000        # optimizer steps
     lr: float = 6e-4
     min_lr_ratio: float = 0.1
@@ -44,6 +45,7 @@ class TrainConfig:
     seed: int = 0
     smoke: bool = False
     compile: bool = True          # torch.compile on CUDA
+    compile_mode: str = 'default'  # or 'reduce-overhead' (CUDA graphs)
     log_every: int = 50
 
     def to_dict(self) -> dict:
@@ -124,7 +126,7 @@ def amp_dtype(device):
 
 
 def compute_loss(model, inputs, targets, num_passes: int,
-                 update: int = 0, rank: int = 0):
+                 update: int = 0, rank: int = 0, initial_states=None):
     """Mean cross-entropy over passes >= 2 (log perplexity).
 
     ``update``/``rank`` seed the per-pass core initial states
@@ -134,6 +136,7 @@ def compute_loss(model, inputs, targets, num_passes: int,
     """
     all_logits = model(inputs, num_passes=num_passes,
                        return_all_passes=True, update=update, rank=rank,
+                       initial_states=initial_states,
                        first_pass_logits=False)
     losses = []
     for logits in all_logits[1:]:
@@ -143,6 +146,21 @@ def compute_loss(model, inputs, targets, num_passes: int,
             logits.reshape(-1, logits.shape[-1]),
             targets.reshape(-1)))
     return torch.stack(losses).mean()
+
+
+def sample_initial_states(raw_model, inputs, num_passes: int,
+                          update: int, rank: int):
+    """Core initial states, sampled eagerly outside torch.compile.
+
+    The seeded Generator construction inside the compiled forward
+    caused a Dynamo graph break every pass; sampling here (same
+    seed protocol) keeps the compiled graph whole and lets CUDA
+    graphs capture static-shape inputs.
+    """
+    shape = tuple(inputs.shape) + (raw_model.config.embed_dim,)
+    return [raw_model._initial_state_for_pass(
+        shape, pass_index, update, rank, None, inputs.device)
+        for pass_index in range(num_passes)]
 
 
 @torch.no_grad()
@@ -158,7 +176,10 @@ def evaluate(model, blocks: EpochBlocks, batch_size: int,
         targets_t = _to_device(targets, device)
         with torch.autocast(device_type=device.type, dtype=amp_dtype(device),
                             enabled=device.type == 'cuda'):
-            loss = compute_loss(model, inputs_t, targets_t, num_passes=2)
+            loss = compute_loss(
+                model, inputs_t, targets_t, num_passes=2,
+                initial_states=sample_initial_states(
+                    model, inputs_t, 2, update=0, rank=0))
         total = loss.detach() if total is None else total + loss.detach()
     if was_training:
         model.train()
@@ -199,6 +220,12 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
     local_rank = int(os.environ.get('LOCAL_RANK', '0'))
     distributed = world_size > 1
     require_cuda_for_distributed(world_size)
+    if device.type == 'cuda':
+        # Static shapes throughout: let cuDNN autotune once.
+        # TF32 settings help Ampere+; T4 (Turing) has no TF32 or
+        # bf16 tensor cores and runs the fp16 autocast path.
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision('high')
     if distributed:
         torch.cuda.set_device(local_rank)
         device = torch.device('cuda', local_rank)
@@ -219,7 +246,12 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
     train_model = model
     compile_active = bool(train_config.compile and device.type == 'cuda')
     if compile_active:
-        train_model = torch.compile(model)
+        # 'reduce-overhead' uses CUDA graphs: shapes here are
+        # static and initial states are sampled outside the graph,
+        # but DDP + CUDA graphs can still interact badly (gradient
+        # buffers are captured), so it is a benchmark option, not
+        # the default.
+        train_model = torch.compile(model, mode=train_config.compile_mode)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=train_config.lr,
         betas=(0.9, 0.95), weight_decay=train_config.weight_decay,
@@ -275,14 +307,26 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
                     (world_size - 1) * train_config.batch_size)
                 inputs_t = _to_device(inputs, device)
                 targets_t = _to_device(targets, device)
-                with torch.autocast(device_type=device.type,
-                                    dtype=amp_dtype(device),
-                                    enabled=device.type == 'cuda'):
-                    loss = compute_loss(
-                        train_model, inputs_t, targets_t, num_passes,
-                        update=step * train_config.grad_accum + micro,
-                        rank=rank)
-                scaler.scale(loss / train_config.grad_accum).backward()
+                update = step * train_config.grad_accum + micro
+                initial_states = sample_initial_states(
+                    raw_model, inputs_t, num_passes, update, rank)
+                # Only the final micro-step needs the DDP gradient
+                # all-reduce (~386MB of fp32 grads); syncing on
+                # every accumulation step doubles that traffic.
+                sync_context = model.no_sync() if (
+                    distributed
+                    and micro < train_config.grad_accum - 1) \
+                    else contextlib.nullcontext()
+                with sync_context:
+                    with torch.autocast(device_type=device.type,
+                                        dtype=amp_dtype(device),
+                                        enabled=device.type == 'cuda'):
+                        loss = compute_loss(
+                            train_model, inputs_t, targets_t, num_passes,
+                            update=update, rank=rank,
+                            initial_states=initial_states)
+                    scaler.scale(
+                        loss / train_config.grad_accum).backward()
                 detached = loss.detach() / train_config.grad_accum
                 loss_total = detached if loss_total is None \
                     else loss_total + detached

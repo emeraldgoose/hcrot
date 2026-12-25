@@ -143,6 +143,30 @@ class TestRecurloopTorchEquivalence(unittest.TestCase):
         self.assertLess(float((out - ref).abs().max()), 1e-5)
         self.assertLess(float((grad_sdpa - x.grad).abs().max()), 1e-5)
 
+    def test_injection_term_and_router_route_match(self):
+        # Speed refactors must not change the math: precomputing
+        # the injection term once per pass, and routing streams
+        # with multiply-adds instead of a batched matmul.
+        from torch_impl.model import Injection, StreamMixer
+
+        torch.manual_seed(0)
+        injection = Injection(16)
+        x = torch.randn(2, 5, 2, 16)
+        p = torch.randn(2, 5, 2, 16)
+        term = injection.prepare(p)
+        self.assertTrue(torch.allclose(
+            injection(x, p), injection(x, term=term), atol=1e-6))
+
+        mixer = StreamMixer(16)
+        h = torch.randn(2, 5, 2, 16)
+        u, residual, beta = mixer.route(h)
+        a, b = mixer.coefficients(h)
+        y = a.transpose(-1, -2) @ h
+        self.assertTrue(torch.allclose(u, y[..., 0, :], atol=1e-6))
+        self.assertTrue(torch.allclose(
+            residual, y[..., 1:, :], atol=1e-6))
+        self.assertTrue(torch.allclose(beta, b, atol=1e-6))
+
     def test_pass_schedule_matches(self):
         from torch_impl.model import passes_for_step
         self.assertEqual([passes_for_step(i) for i in range(9)],

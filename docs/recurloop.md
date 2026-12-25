@@ -118,16 +118,35 @@ T4 x2의 fp16 peak는 합쳐 약 130 TFLOPS입니다. T4는 Turing이라 bf16 �
 - Dynamic HC 라우터 계수를 sublayer당 한 번만 계산(기존 2회)
 - RMSNorm/LayerNorm을 fp32로 실행해 AMP dtype 불일치 경고와 비융합 경로 제거
 - RoPE 테이블 캐시, DDP buffer broadcast 비활성화
-- `torch.compile` 기본 on(실패 시 eager로 자동 폴백), 마이크로배치 32/GPU × grad accum 1로 확대
+- `torch.compile` 기본 on(실패 시 eager로 자동 폴백)
 - 호스트 동기화 제거(loss는 로깅 시점에만 변환), 타 rank 블록은 materialize 없이 skip, pinned memory 비동기 전송
 
-최적화 후 처리량은 아직 실측 전입니다. 노트북의 벤치마크 셀(`--benchmark-steps 30`)로 본 학습 전에 측정하세요. 1B 토큰을 주간 쿼터 30시간 안에 넣으려면 약 9,300 tokens/s 이상이 필요합니다. gradient checkpointing은 기본 on이며, `--no-gradient-checkpointing --batch-size 16 --grad-accum 2` 조합이 메모리에 들어가면 더 빠를 수 있어 벤치마크로 비교할 가치가 있습니다.
+1차 최적화 후 실측(2026-12-25, batch 16/GPU × grad accum 2, gradient checkpointing on)은 **3,289 tokens/s**였습니다. batch 32 × accum 1은 T4 16GB에서 OOM이라 기본값을 16 × 2로 되돌렸습니다. 토큰당 학습 연산은 truncated backprop(마지막 4 core iteration만 backward)을 반영하면 약 2.5 GFLOP, gradient checkpointing 재계산까지 약 3.1 GFLOP으로 추정합니다. 3,289 tokens/s는 합산 약 8~10 TFLOPS, T4 x2 fp16 peak(약 130 TFLOPS) 대비 MFU 약 6~8%입니다. GEMM 자체보다 작은 커널·elementwise·동기화 오버헤드가 지배적이라는 뜻이라 2차 최적화를 적용했습니다.
+
+- core 초기 상태를 컴파일 영역 밖에서 샘플링(Dynamo graph break 제거), `torch.compiler.disable` 병행
+- DDP `no_sync`: grad accum 중간 micro-step에서는 gradient all-reduce(약 386MB) 생략
+- 주입 항 $\Delta t (P B^\top)$를 pass당 1회만 계산(기존 core iteration마다 8회)
+- 잔차 스트림을 AMP dtype(fp16)으로 유지: 임베딩 fp32 출력이 스트림 elementwise 연산을 전부 fp32로 승격시키고 있었습니다
+- Dynamic HC 라우팅을 batched matmul에서 stream별 multiply-add로, 계수 dtype을 스트림에 맞춤
+- cuDNN benchmark on, float32 matmul precision high(TF32는 Ampere 이상에서만 유효)
+
+벤치마크 매트릭스(노트북 셀)로 아래 조합을 비교하세요. gradient checkpointing을 끄면 재계산(약 20% 연산)이 사라지지만, 유지되는 activation이 batch 16에서 대략 12GB 수준으로 추정돼 OOM 가능성이 큽니다. batch 8 × accum 4는 그 절반이라 들어갈 가능성이 있습니다.
+
+| 조합 | batch/GPU | accum | checkpointing | compile |
+|---|---|---|---|---|
+| A (기본) | 16 | 2 | on | default |
+| B | 16 | 2 | off | default |
+| C | 8 | 4 | off | default |
+| D | 16 | 2 | on | off |
+| E | 16 | 2 | on | reduce-overhead |
+
+`reduce-overhead`(CUDA graphs)는 shape이 고정이고 초기 상태 샘플링을 그래프 밖으로 뺐지만, DDP gradient buffer 캡처와 충돌할 수 있어 벤치마크에서 확인 후에만 쓰세요. 1B 토큰을 주간 쿼터 30시간 안에 넣으려면 약 9,300 tokens/s 이상이 필요합니다.
 
 - 1B 토큰(약 10 tokens/parameter): 실측 처리량으로 다시 계산해야 합니다.
 - 처리량이 추정 하한에 가까우면 토큰 예산을 줄이는 편이 낫습니다. 단, 예산이 LR 스케줄 지평을 정하므로 학습 초반에 결정해야 합니다.
 - $T$를 줄이면 처리량은 늘지만 공식 구조에서 멀어집니다. 기본값은 공식대로 8로 두고, 조정은 실측 뒤에 합니다.
 
-유효 배치 32,768 토큰(32/GPU × grad accum 1 × 2 GPU × seq 512)이면 1B 토큰은 30,518 스텝입니다. 체크포인트는 500 스텝마다 원자적으로 저장합니다. 세션이 끝나면 `/kaggle/working`이 초기화되므로, 닫기 전에 체크포인트를 Dataset으로 저장하거나 다운로드해야 합니다. 토크나이저와 데이터 샤드(약 2GB)는 첫 준비 후 Kaggle Dataset으로 저장해 두세요. 다음 세션에서 그 Dataset을 Add Input으로 붙이면 노트북 설정 셀이 `/kaggle/input` 아래 캐시(`metadata.json` + `train_*.bin`/`val_*.bin` + `tokenizer-recurloop.json`)를 자동으로 찾아 읽기 전용으로 재사용하고, 데이터 준비 셀을 건너뜁니다. 캐시가 없으면 기존처럼 `/kaggle/working`에 새로 준비합니다.
+유효 배치 32,768 토큰(16/GPU × grad accum 2 × 2 GPU × seq 512)이면 1B 토큰은 30,518 스텝입니다. 체크포인트는 500 스텝마다 원자적으로 저장합니다. 세션이 끝나면 `/kaggle/working`이 초기화되므로, 닫기 전에 체크포인트를 Dataset으로 저장하거나 다운로드해야 합니다. 토크나이저와 데이터 샤드(약 2GB)는 첫 준비 후 Kaggle Dataset으로 저장해 두세요. 다음 세션에서 그 Dataset을 Add Input으로 붙이면 노트북 설정 셀이 `/kaggle/input` 아래 캐시(`metadata.json` + `train_*.bin`/`val_*.bin` + `tokenizer-recurloop.json`)를 자동으로 찾아 읽기 전용으로 재사용하고, 데이터 준비 셀을 건너뜁니다. 캐시가 없으면 기존처럼 `/kaggle/working`에 새로 준비합니다.
 
 ## 논문과의 차이 (남은 명시적 선택)
 
