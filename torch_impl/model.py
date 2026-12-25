@@ -1,10 +1,18 @@
 """PyTorch mirror of hcrot's Recurloop model for GPU training.
 
 The architecture, parameter names, and math match
-``hcrot/layers/looped.py`` exactly; only the Linear weight layout
-differs (PyTorch ``nn.Linear`` stores ``(out, in)``, hcrot stores
-``(in, out)``). ``torch_impl/convert.py`` transposes on export and a
-test verifies logit equivalence between the two implementations.
+``hcrot/layers/looped.py`` exactly, following the paper and the
+authors' released inference code (reimplemented from the formulas,
+not copied): gated RMS-rescaled feedback, official Dynamic HC
+router parameterization, random core initial state with coupled
+decay/injection, ``C`` readout through a two-stream coda, pre-norm
+blocks with relu-squared MLP, interleaved RoPE, QK norm, and XSA
+(our addition). Only the Linear weight layout differs (PyTorch
+``nn.Linear`` stores ``(out, in)``, hcrot stores ``(in, out)``);
+parameters stored in the official layout in both implementations
+(``injection.B``, router dynamic projections) are not transposed.
+``torch_impl/convert.py`` handles the mapping and a test verifies
+logit/gradient equivalence between the two implementations.
 """
 
 import math
@@ -30,16 +38,19 @@ def passes_for_step(step: int) -> int:
 class RecurloopConfig:
     vocab_size: int = 16384
     embed_dim: int = 1024
-    num_heads: int = 16
+    num_heads: int = 8
     prelude_layers: int = 2
     core_layers: int = 2
     coda_layers: int = 2
-    hidden_dim: int = 2816
-    core_iterations: int = 4
+    hidden_dim: int = 4096
+    core_iterations: int = 8
     backprop_iterations: int = 4
     feedback_strength: float = 0.3
     exclusive: bool = True
     rope_base: float = 50000.0
+    norm_eps: float = 1e-5
+    begin_token_id: int = 0
+    end_token_id: int = 4
     gradient_checkpointing: bool = False
 
     def to_dict(self) -> dict:
@@ -52,7 +63,7 @@ class RecurloopConfig:
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6):
+    def __init__(self, dim: int, eps: float = 1e-5):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
@@ -62,7 +73,7 @@ class RMSNorm(nn.Module):
 
 
 def apply_rope(x, base: float = 50000.0, start_pos: int = 0):
-    """Half-split RoPE on (bsz, heads, seq, head_dim)."""
+    """Interleaved (adjacent-pair) RoPE on (bsz, heads, seq, head_dim)."""
     head_dim = x.shape[-1]
     theta = base ** (-2 * torch.arange(
         head_dim // 2, dtype=torch.float32, device=x.device) / head_dim)
@@ -70,15 +81,16 @@ def apply_rope(x, base: float = 50000.0, start_pos: int = 0):
         start_pos, start_pos + x.shape[-2],
         dtype=torch.float32, device=x.device)
     angles = positions[:, None] * theta[None, :]
-    cos = torch.cat([angles.cos()] * 2, dim=-1).to(x.dtype)
-    sin = torch.cat([angles.sin()] * 2, dim=-1).to(x.dtype)
-    half = head_dim // 2
-    rotated = torch.cat([-x[..., half:], x[..., :half]], dim=-1)
+    cos = torch.repeat_interleave(angles.cos(), 2, dim=-1).to(x.dtype)
+    sin = torch.repeat_interleave(angles.sin(), 2, dim=-1).to(x.dtype)
+    pairs = x.reshape(x.shape[:-1] + (head_dim // 2, 2))
+    rotated = torch.stack([-pairs[..., 1], pairs[..., 0]], dim=-1)
+    rotated = rotated.reshape(x.shape)
     return x * cos + rotated * sin
 
 
 class CausalSelfAttention(nn.Module):
-    """RoPE attention with q/k biases and exclusive self attention."""
+    """Bias-free RoPE attention with QK norm and XSA."""
 
     def __init__(self, config: RecurloopConfig):
         super().__init__()
@@ -89,8 +101,8 @@ class CausalSelfAttention(nn.Module):
         self.head_dim = dim // config.num_heads
         self.exclusive = config.exclusive
         self.rope_base = config.rope_base
-        self.q_proj = nn.Linear(dim, dim, bias=True)
-        self.k_proj = nn.Linear(dim, dim, bias=True)
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.k_proj = nn.Linear(dim, dim, bias=False)
         self.v_proj = nn.Linear(dim, dim, bias=False)
         self.out_proj = nn.Linear(dim, dim, bias=False)
 
@@ -101,6 +113,9 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x, start_pos: int = 0):
         q = apply_rope(self._split(self.q_proj(x)), self.rope_base, start_pos)
         k = apply_rope(self._split(self.k_proj(x)), self.rope_base, start_pos)
+        # Weightless QK RMSNorm after RoPE, as in the official code.
+        q = F.rms_norm(q, (self.head_dim,), eps=1e-6)
+        k = F.rms_norm(k, (self.head_dim,), eps=1e-6)
         v = self._split(self.v_proj(x))
         # Manual attention keeps the XSA projection exact and matches
         # the hcrot implementation; SDPA would hide the value vectors.
@@ -121,119 +136,121 @@ class CausalSelfAttention(nn.Module):
         return self.out_proj(merged)
 
 
-class SwiGLU(nn.Module):
+class ReluSquaredMLP(nn.Module):
+    """Official Recurloop MLP: proj(relu(fc(x))^2 * 0.5), no biases."""
+
     def __init__(self, config: RecurloopConfig):
         super().__init__()
-        self.gate_proj = nn.Linear(config.embed_dim, config.hidden_dim, bias=False)
-        self.up_proj = nn.Linear(config.embed_dim, config.hidden_dim, bias=False)
-        self.down_proj = nn.Linear(config.hidden_dim, config.embed_dim, bias=False)
+        self.fc = nn.Linear(config.embed_dim, config.hidden_dim, bias=False)
+        self.proj = nn.Linear(config.hidden_dim, config.embed_dim, bias=False)
 
     def forward(self, x):
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        return self.proj(F.relu(self.fc(x)).square() * 0.5)
 
 
 class StreamMixer(nn.Module):
-    """Dynamic Hyper-Connections for two streams; see hcrot mirror."""
+    """Dynamic Hyper-Connections router; see hcrot mirror."""
 
     def __init__(self, embed_dim: int, eps: float = 1e-6):
         super().__init__()
         self.embed_dim = embed_dim
-        self.eps = eps
-        coeff_dim = 8
-        self.phi = nn.Linear(NUM_STREAMS * embed_dim, coeff_dim, bias=True)
-        self.alpha = nn.Parameter(torch.full((coeff_dim,), 0.1))
-        base = torch.zeros(coeff_dim)
-        base[0:2] = 0.5
-        base[2:4] = 1.0
-        base[4] = 1.0
-        base[7] = 1.0
-        self.base = nn.Parameter(base)
+        self.layer_norm = nn.LayerNorm(embed_dim, eps=eps)
+        static_alpha = torch.zeros(NUM_STREAMS, 3)
+        static_alpha[:, 0] = 0.5
+        static_alpha[0, 1] = 1.0
+        static_alpha[1, 2] = 1.0
+        self.static_alpha = nn.Parameter(static_alpha)
+        self.static_beta = nn.Parameter(torch.ones(NUM_STREAMS))
+        self.dynamic_alpha_fn = nn.Parameter(
+            torch.randn(embed_dim, 3) * 0.01)
+        self.dynamic_beta_fn = nn.Parameter(torch.randn(embed_dim) * 0.01)
+        self.dynamic_alpha_scale = nn.Parameter(torch.full((1,), 0.01))
+        self.dynamic_beta_scale = nn.Parameter(torch.full((1,), 0.01))
 
     def coefficients(self, h):
-        flat = h.reshape(h.shape[:-2] + (NUM_STREAMS * self.embed_dim,))
-        normed = flat * torch.rsqrt(
-            flat.float().pow(2).mean(-1, keepdim=True) + self.eps).to(flat.dtype)
-        coeff = self.alpha * torch.tanh(self.phi(normed)) + self.base
-        pre = coeff[..., 0:2]
-        post = coeff[..., 2:4]
-        res = coeff[..., 4:8].reshape(coeff.shape[:-1] + (2, 2))
-        return pre, post, res
+        z = self.layer_norm(h)
+        a = self.static_alpha + self.dynamic_alpha_scale * torch.tanh(
+            z @ self.dynamic_alpha_fn)
+        b = self.static_beta + self.dynamic_beta_scale * torch.tanh(
+            z @ self.dynamic_beta_fn)
+        return a, b
 
     def forward_pre(self, h):
-        pre, _, _ = self.coefficients(h)
-        return (pre[..., :, None] * h).sum(-2)
+        a, _ = self.coefficients(h)
+        y = a.transpose(-1, -2) @ h
+        self._residual = y[..., 1:, :]
+        return y[..., 0, :]
 
     def forward_post(self, h, y):
-        _, post, res = self.coefficients(h)
-        return res @ h + post[..., :, None] * y[..., None, :]
+        _, b = self.coefficients(h)
+        return self._residual + b[..., :, None] * y[..., None, :]
 
 
 class FeedbackGate(nn.Module):
-    """g = sigmoid(G RMSNorm(e)); a = s(e) RMSNorm((U h_prev) * g)."""
+    """g = sigmoid(G RMSNorm(e)); a = s(e) RMSNorm((U h_prev) * g).
 
-    def __init__(self, embed_dim: int, eps: float = 1e-6):
+    Weightless RMSNorms and a non-detached RMS scale, matching the
+    official implementation and the hcrot manual backward.
+    """
+
+    def __init__(self, embed_dim: int, eps: float = 1e-5):
         super().__init__()
         self.eps = eps
-        self.gate_norm = RMSNorm(embed_dim, eps)
         self.gate_proj = nn.Linear(embed_dim, embed_dim, bias=False)
         self.feedback_proj = nn.Linear(embed_dim, embed_dim, bias=False)
-        self.feedback_norm = RMSNorm(embed_dim, eps)
 
     def forward(self, e, prev_h, mask=None):
-        gate = torch.sigmoid(self.gate_proj(self.gate_norm(e)))
+        gate = torch.sigmoid(self.gate_proj(
+            F.rms_norm(e, (e.shape[-1],), eps=self.eps)))
         projected = self.feedback_proj(prev_h)
-        # Detached RMS scale, matching the hcrot manual backward.
+        normed = F.rms_norm(projected * gate, (e.shape[-1],), eps=self.eps)
         scale = torch.sqrt(
-            e.detach().float().pow(2).mean(-1, keepdim=True) + self.eps
-        ).to(e.dtype)
-        a = scale * self.feedback_norm(projected * gate)
+            e.float().pow(2).mean(-1, keepdim=True) + self.eps).to(e.dtype)
+        a = scale * normed
         if mask is not None:
             a = a * mask
         return a
 
 
+class Injection(nn.Module):
+    """Coupled decay/injection: x*exp(-dt*exp(A_log)) + dt*(p @ B^T)."""
+
+    def __init__(self, embed_dim: int):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.dt_bias = nn.Parameter(torch.full(
+            (embed_dim,), math.log(math.exp(0.1) - 1)))
+        self.A_log = nn.Parameter(torch.zeros(embed_dim))
+        self.B = nn.Parameter(torch.randn(embed_dim, embed_dim)
+                              * math.sqrt(2 / (5 * embed_dim)))
+
+    def forward(self, x, p):
+        dt = F.softplus(self.dt_bias)
+        return x * torch.exp(-dt * torch.exp(self.A_log)) \
+            + dt * (p @ self.B.T)
+
+
 class RecurBlock(nn.Module):
-    """Two-stream sandwich block with Dynamic HC around sublayers."""
+    """Pre-norm two-stream block with Dynamic HC routing."""
 
     def __init__(self, config: RecurloopConfig):
         super().__init__()
         dim = config.embed_dim
-        self.norm1 = RMSNorm(dim)
+        self.norm1 = RMSNorm(dim, eps=config.norm_eps)
         self.attn = CausalSelfAttention(config)
-        self.norm2 = RMSNorm(dim)
-        self.norm3 = RMSNorm(dim)
-        self.mlp = SwiGLU(config)
-        self.norm4 = RMSNorm(dim)
+        self.norm2 = RMSNorm(dim, eps=config.norm_eps)
+        self.mlp = ReluSquaredMLP(config)
         self.mixer_attn = StreamMixer(dim)
         self.mixer_mlp = StreamMixer(dim)
 
     def forward(self, h):
         u = self.mixer_attn.forward_pre(h)
         y = self.attn(self.norm1(u))
-        h = self.norm2(self.mixer_attn.forward_post(h, y))
+        h = self.mixer_attn.forward_post(h, y)
         u = self.mixer_mlp.forward_pre(h)
-        y = self.mlp(self.norm3(u))
-        h = self.norm4(self.mixer_mlp.forward_post(h, y))
+        y = self.mlp(self.norm2(u))
+        h = self.mixer_mlp.forward_post(h, y)
         return h
-
-
-class SandwichBlock(nn.Module):
-    """Single-stream sandwich block used by the coda."""
-
-    def __init__(self, config: RecurloopConfig):
-        super().__init__()
-        dim = config.embed_dim
-        self.norm1 = RMSNorm(dim)
-        self.attn = CausalSelfAttention(config)
-        self.norm2 = RMSNorm(dim)
-        self.norm3 = RMSNorm(dim)
-        self.mlp = SwiGLU(config)
-        self.norm4 = RMSNorm(dim)
-
-    def forward(self, x):
-        x = self.norm2(x + self.attn(self.norm1(x)))
-        x = self.norm4(x + self.mlp(self.norm3(x)))
-        return x
 
 
 class Recurloop(nn.Module):
@@ -244,19 +261,19 @@ class Recurloop(nn.Module):
         self.config = config or RecurloopConfig()
         cfg = self.config
         self.token_embedding = nn.Embedding(cfg.vocab_size, cfg.embed_dim)
-        self.feedback = FeedbackGate(cfg.embed_dim)
+        self.feedback = FeedbackGate(cfg.embed_dim, eps=cfg.norm_eps)
         self.prelude = nn.ModuleList(
             [RecurBlock(cfg) for _ in range(cfg.prelude_layers)])
+        self.ln_prelude = RMSNorm(cfg.embed_dim, eps=cfg.norm_eps)
         self.core = nn.ModuleList(
             [RecurBlock(cfg) for _ in range(cfg.core_layers)])
-        self.injection = nn.Linear(cfg.embed_dim, cfg.embed_dim, bias=False)
-        self.decay_raw = nn.Parameter(
-            torch.full((NUM_STREAMS, cfg.embed_dim), -2.2))
-        self.readout_mix = nn.Parameter(torch.zeros(NUM_STREAMS))
+        self.injection = Injection(cfg.embed_dim)
+        self.readout = nn.Linear(cfg.embed_dim, cfg.embed_dim, bias=False)
         self.coda = nn.ModuleList(
-            [SandwichBlock(cfg) for _ in range(cfg.coda_layers)])
-        self.ln_f = RMSNorm(cfg.embed_dim)
-        self.embedding_scale = math.sqrt(cfg.embed_dim)
+            [RecurBlock(cfg) for _ in range(cfg.coda_layers)])
+        self.ln_f = RMSNorm(cfg.embed_dim, eps=cfg.norm_eps)
+        # Official embedding scale is 1.0.
+        self.embedding_scale = 1.0
         self._reset_parameters()
 
     def num_parameters(self) -> int:
@@ -278,24 +295,22 @@ class Recurloop(nn.Module):
                     param, mean=0.0, std=scale, a=-3 * scale, b=3 * scale)
 
         for name, param in self.named_parameters():
-            if name.endswith('out_proj.weight') or name.endswith('down_proj.weight'):
+            if name.endswith('out_proj.weight') or \
+                    name.endswith('mlp.proj.weight'):
                 truncated(param, out_std)
-            elif 'mixer' in name and name.endswith('phi.weight'):
+            elif 'mixer' in name and ('dynamic_alpha_fn' in name
+                                      or 'dynamic_beta_fn' in name):
                 truncated(param, 0.01)
             elif 'mixer' in name:
-                continue  # alpha/base identity start, phi bias stays
+                continue  # router identity start
+            elif name in ('injection.dt_bias', 'injection.A_log'):
+                continue
+            elif 'norm' in name and name.endswith('.weight'):
+                nn.init.ones_(param)
             elif name.endswith('.bias'):
                 nn.init.zeros_(param)
-            elif 'norm' in name or name == 'ln_f.weight':
-                nn.init.ones_(param)
-            elif name in ('decay_raw', 'readout_mix'):
-                continue
             else:
                 truncated(param, std)
-        # Mixer phi biases start at zero.
-        for module in self.modules():
-            if isinstance(module, StreamMixer):
-                nn.init.zeros_(module.phi.bias)
 
     def _maybe_checkpoint(self, block, x):
         if self.config.gradient_checkpointing and self.training \
@@ -303,37 +318,74 @@ class Recurloop(nn.Module):
             return checkpoint(block, x, use_reentrant=False)
         return block(x)
 
-    def _run_pass(self, tokens, prev_h, feedback_mask):
+    def sample_initial_state(self, shape, generator=None, device=None):
+        """One pass of core initial state, shape (bsz, seq, D)."""
+        std = math.sqrt(2 / (5 * self.config.embed_dim))
+        state = torch.empty(shape, device=device)
+        with torch.no_grad():
+            nn.init.trunc_normal_(
+                state, mean=0.0, std=std, a=-3 * std, b=3 * std,
+                generator=generator)
+        return state
+
+    def _initial_state_for_pass(self, shape, pass_index, update, rank,
+                                initial_states, device):
+        if initial_states is not None:
+            if isinstance(initial_states, (list, tuple)):
+                return initial_states[pass_index]
+            return initial_states
+        # Official seeding protocol: fresh state per update/pass/rank,
+        # deterministic for a fixed update (evaluation).
+        seed = 42 + 100003 * int(update) + 101 * int(rank) + 1009 * pass_index
+        generator = torch.Generator(device='cpu').manual_seed(seed)
+        return self.sample_initial_state(
+            shape, generator=generator, device='cpu').to(device)
+
+    def _boundary_mask(self, tokens):
+        """Feedback multiplier (bsz, seq, 1): 0 at document boundaries."""
+        cfg = self.config
+        mask = torch.ones(
+            tokens.shape + (1,), dtype=torch.float32, device=tokens.device)
+        mask[:, 0] = 0.0
+        if tokens.shape[1] > 1:
+            boundary = (tokens[:, :-1] == cfg.end_token_id) | \
+                (tokens[:, 1:] == cfg.begin_token_id)
+            mask[:, 1:, 0] = torch.where(
+                boundary, 0.0, 1.0).float()
+        return mask
+
+    def _run_pass(self, tokens, prev_h, feedback_mask, initial_state):
         cfg = self.config
         e = self.token_embedding(tokens) * self.embedding_scale
         if prev_h is None:
-            prev_h = torch.zeros_like(e)
-        shifted = torch.cat(
-            [torch.zeros_like(e[:, :1]), prev_h[:, :-1]], dim=1)
-        a = self.feedback(e, shifted, mask=feedback_mask)
+            # Pass 1 skips feedback entirely (second stream = e).
+            a = torch.zeros_like(e)
+        else:
+            shifted = torch.cat(
+                [torch.zeros_like(e[:, :1]), prev_h[:, :-1]], dim=1)
+            a = self.feedback(e, shifted, mask=feedback_mask)
         streams = torch.stack(
             [e, e + cfg.feedback_strength * a], dim=2)
         x = streams
         for block in self.prelude:
             x = self._maybe_checkpoint(block, x)
-        decay = torch.exp(-F.softplus(self.decay_raw))
-        injected = self.injection(x)
-        h = x
+        p = self.ln_prelude(x)
+        # Core loop from the random initial state, replicated to both
+        # streams; prelude information enters only via injection.
+        h = torch.stack([initial_state, initial_state], dim=2)
         first_kept = max(0, cfg.core_iterations - cfg.backprop_iterations)
         for iteration in range(cfg.core_iterations):
             if iteration == first_kept and first_kept > 0:
                 # Truncated backprop: detach the boundary state. The
                 # injection path still carries gradients to Prelude.
                 h = h.detach()
-            h = decay * h + injected
+            h = self.injection(h, p)
             for block in self.core:
                 h = self._maybe_checkpoint(block, h)
-        weights = torch.softmax(self.readout_mix, dim=0)
-        combined = (weights[None, None, :, None] * h).sum(2)
-        y = self.ln_f(combined)
+        y = self.readout(h)
         for block in self.coda:
             y = self._maybe_checkpoint(block, y)
-        final_hidden = self.ln_f(y)
+        final_hidden = self.ln_f(y.sum(dim=2))
         logits = final_hidden @ self.token_embedding.weight.T
         return logits, final_hidden
 
@@ -341,14 +393,24 @@ class Recurloop(nn.Module):
                 tokens,
                 num_passes: int = 2,
                 feedback_mask=None,
-                return_all_passes: bool = False):
+                return_all_passes: bool = False,
+                update: int = 0,
+                rank: int = 0,
+                initial_states=None):
         if num_passes < 1:
             raise ValueError('num_passes must be at least 1')
+        if feedback_mask is None:
+            feedback_mask = self._boundary_mask(tokens)
+        shape = tuple(tokens.shape) + (self.config.embed_dim,)
         prev_h = None
         all_logits: List[torch.Tensor] = []
         logits = None
-        for _ in range(num_passes):
-            logits, prev_h = self._run_pass(tokens, prev_h, feedback_mask)
+        for pass_index in range(num_passes):
+            initial_state = self._initial_state_for_pass(
+                shape, pass_index, update, rank, initial_states,
+                tokens.device)
+            logits, prev_h = self._run_pass(
+                tokens, prev_h, feedback_mask, initial_state)
             all_logits.append(logits)
         if return_all_passes:
             return all_logits
@@ -357,18 +419,34 @@ class Recurloop(nn.Module):
     @torch.no_grad()
     def generate(self, tokens, max_new_tokens: int, num_passes: int = 2,
                  temperature: float = 0.0, eos_token_id: Optional[int] = None):
-        """Greedy/sampled generation by full recompute (no KV cache)."""
+        """Greedy/sampled generation by full recompute (no KV cache).
+
+        Core initial states are sampled once for the prompt and
+        extended by one column per generated token.
+        """
         was_training = self.training
         self.eval()
         try:
+            shape = tuple(tokens.shape) + (self.config.embed_dim,)
+            initial_states = [
+                self.sample_initial_state(shape, device=tokens.device)
+                for _ in range(num_passes)
+            ]
             for _ in range(max_new_tokens):
-                logits = self(tokens, num_passes=num_passes)[:, -1]
+                logits = self(tokens, num_passes=num_passes,
+                              initial_states=initial_states)[:, -1]
                 if temperature <= 0:
                     next_token = logits.argmax(dim=-1, keepdim=True)
                 else:
                     probs = torch.softmax(logits / temperature, dim=-1)
                     next_token = torch.multinomial(probs, 1)
                 tokens = torch.cat([tokens, next_token], dim=1)
+                column_shape = (tokens.shape[0], 1, self.config.embed_dim)
+                initial_states = [
+                    torch.cat([state, self.sample_initial_state(
+                        column_shape, device=tokens.device)], dim=1)
+                    for state in initial_states
+                ]
                 if eos_token_id is not None and tokens.shape[0] == 1 \
                         and int(next_token[0, 0]) == eos_token_id:
                     break

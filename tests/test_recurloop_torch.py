@@ -43,13 +43,21 @@ class TestRecurloopTorchEquivalence(unittest.TestCase):
 
     def test_logits_and_gradients_match(self):
         tokens = self.rng.integers(0, 40, (2, 6))
-        logits = self.hcrot_model(tokens, num_passes=3)
-        dz = self.rng.standard_normal(logits.shape)
+        tokens[0, 2] = 0   # begin: document boundary
+        tokens[1, 3] = 4   # end: document boundary
+        # Pin the same core initial states in both implementations.
+        inits = [(self.rng.standard_normal((2, 6, 16)) * 0.05)
+                 .astype(np.float32) for _ in range(3)]
+        logits = self.hcrot_model(tokens, num_passes=3,
+                                  initial_states=inits)
+        dz = (self.rng.standard_normal(logits.shape) * 0.1).astype(
+            np.float32)
         dw, db = self.hcrot_model.backward([None, dz, dz])
 
         tokens_t = torch.as_tensor(tokens)
         all_logits = self.torch_model(
-            tokens_t, num_passes=3, return_all_passes=True)
+            tokens_t, num_passes=3, return_all_passes=True,
+            initial_states=[torch.as_tensor(x) for x in inits])
         dz_t = torch.as_tensor(dz, dtype=torch.float32)
         loss = (all_logits[1] * dz_t).sum() + (all_logits[2] * dz_t).sum()
         loss.backward()
@@ -85,6 +93,7 @@ class TestRecurloopTorchEquivalence(unittest.TestCase):
             hidden_dim=32, core_iterations=3, backprop_iterations=4)
         clone.load_state_dict(state)
         tokens = self.rng.integers(0, 40, (1, 5))
+        # Default initial-state seeding is deterministic (update=0).
         self.assertTrue(np.allclose(
             clone(tokens, num_passes=2),
             self.hcrot_model(tokens, num_passes=2), atol=1e-6))

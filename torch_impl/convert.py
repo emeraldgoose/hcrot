@@ -2,8 +2,10 @@
 
 PyTorch ``nn.Linear`` stores weight as ``(out, in)`` and bias as
 ``(out,)``; hcrot stores ``(in, out)`` and ``(1, out)``. Every other
-parameter (embedding, RMSNorm weights, decay, readout mix, Dynamic
-HC alpha/base) has the same layout in both implementations.
+parameter (embedding, norm weights, injection B/dt_bias/A_log,
+router static/dynamic coefficients) has the same layout in both
+implementations. LayerNorm biases stay one-dimensional; only
+nn.Linear biases become ``(1, out)``.
 """
 
 import json
@@ -24,7 +26,8 @@ def torch_state_to_hcrot(state_dict: Dict) -> Dict[str, np.ndarray]:
                 and 'token_embedding' not in name:
             # nn.Linear (out, in) -> hcrot Linear (in, out).
             array = array.T.copy()
-        elif name.endswith('.bias') and array.ndim == 1:
+        elif name.endswith('.bias') and array.ndim == 1 \
+                and 'layer_norm' not in name:
             # nn.Linear bias (out,) -> hcrot bias (1, out).
             array = array[None, :].copy()
         converted[name] = array

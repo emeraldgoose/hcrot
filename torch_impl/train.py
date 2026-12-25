@@ -121,11 +121,17 @@ def amp_dtype(device):
     return torch.bfloat16 if major >= 8 else torch.float16
 
 
-def compute_loss(model, inputs, targets, num_passes: int):
-    """Mean cross-entropy over passes >= 2 (log perplexity)."""
-    mask = (inputs != 0).unsqueeze(-1).float()
+def compute_loss(model, inputs, targets, num_passes: int,
+                 update: int = 0, rank: int = 0):
+    """Mean cross-entropy over passes >= 2 (log perplexity).
+
+    ``update``/``rank`` seed the per-pass core initial states
+    (official protocol), so each training step sees fresh states
+    while evaluation at ``update=0`` is deterministic. Document
+    boundary feedback masking is derived inside the model.
+    """
     all_logits = model(inputs, num_passes=num_passes,
-                       feedback_mask=mask, return_all_passes=True)
+                       return_all_passes=True, update=update, rank=rank)
     losses = []
     for logits in all_logits[1:]:
         losses.append(F.cross_entropy(
@@ -235,7 +241,7 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
         optimizer.zero_grad(set_to_none=True)
         num_passes = passes_for_step(step)
         loss_value = 0.0
-        for _ in range(train_config.grad_accum):
+        for micro in range(train_config.grad_accum):
             inputs, targets = train_blocks.next_batch(train_config.batch_size)
             # Skip other ranks' blocks so ranks never share data.
             for _ in range(world_size - 1):
@@ -245,7 +251,10 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
             with torch.autocast(device_type=device.type,
                                 dtype=amp_dtype(device),
                                 enabled=device.type == 'cuda'):
-                loss = compute_loss(model, inputs_t, targets_t, num_passes)
+                loss = compute_loss(
+                    model, inputs_t, targets_t, num_passes,
+                    update=step * train_config.grad_accum + micro,
+                    rank=rank)
             scaler.scale(loss / train_config.grad_accum).backward()
             loss_value += float(loss.detach()) / train_config.grad_accum
         scaler.unscale_(optimizer)

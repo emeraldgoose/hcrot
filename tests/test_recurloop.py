@@ -44,13 +44,12 @@ class TestFeedbackGate(RecurloopTestCase):
 
         gate(e, prev_h)
         de, dprev, dw, _ = gate.backward(dz)
-        # de is not checked numerically: s(e) is detached by design,
-        # so the manual gradient intentionally excludes ds/de.
-        self.assertTrue(np.isfinite(de).all())
+        # s(e) is not detached (official form), so de is exact too.
+        self.assertAlmostEqual(
+            de[0, 1, 2], numeric_grad(loss, e, (0, 1, 2)), places=6)
         self.assertAlmostEqual(
             dprev[1, 2, 3], numeric_grad(loss, prev_h, (1, 2, 3)), places=6)
-        for name in ('gate_proj.weight', 'feedback_proj.weight',
-                     'gate_norm.weight', 'feedback_norm.weight'):
+        for name in ('gate_proj.weight', 'feedback_proj.weight'):
             param = dict(gate.named_parameters())[name]
             index = tuple(min(1, s - 1) for s in param.shape)
             self.assertAlmostEqual(
@@ -67,7 +66,6 @@ class TestFeedbackGate(RecurloopTestCase):
 class TestStreamMixer(RecurloopTestCase):
     def test_numeric_gradients(self):
         mixer = layers.StreamMixer(8)
-        mixer.base = Parameter(np.array(mixer.base, dtype=np.float64))
         h = self.rng.standard_normal((2, 3, 2, 8))
         y = self.rng.standard_normal((2, 3, 8))
         dz = self.rng.standard_normal((2, 3, 2, 8))
@@ -79,7 +77,6 @@ class TestStreamMixer(RecurloopTestCase):
             return float(np.sum(out * dz) + np.sum(u * du_seed))
 
         mixer.forward_pre(h)
-        mixer._y = y
         mixer.forward_post(h, y)
         dy = mixer.backward_post(dz)
         dh, dw, db = mixer.backward_pre(du_seed)
@@ -87,22 +84,26 @@ class TestStreamMixer(RecurloopTestCase):
             dh[0, 1, 1, 2], numeric_grad(loss, h, (0, 1, 1, 2)), places=6)
         self.assertAlmostEqual(
             dy[1, 2, 3], numeric_grad(loss, y, (1, 2, 3)), places=6)
-        for name, grads in (('phi.weight', dw), ('alpha', dw),
-                            ('base', dw), ('phi.bias', db)):
+        for name, grads in (('static_alpha', dw), ('static_beta', dw),
+                            ('dynamic_alpha_fn', dw),
+                            ('dynamic_beta_fn', dw),
+                            ('dynamic_alpha_scale', dw),
+                            ('dynamic_beta_scale', dw),
+                            ('layer_norm.weight', dw),
+                            ('layer_norm.bias', db)):
             param = dict(mixer.named_parameters())[name]
             index = tuple(min(1, s - 1) for s in param.shape)
-            # Linear bias gradients drop the leading 1 dimension.
-            grad_index = index[-grads[name].ndim:]
             self.assertAlmostEqual(
-                grads[name][grad_index], numeric_grad(loss, param, index),
+                grads[name][index], numeric_grad(loss, param, index),
                 places=6, msg=name)
 
     def test_identity_start(self):
-        # With phi = 0 the coefficients are exactly the static base:
-        # pre averages, post writes to both, res is the identity.
+        # With dynamic projections zeroed the coefficients are the
+        # static identity start: read averages, write adds to both
+        # residual streams unchanged.
         mixer = layers.StreamMixer(4)
-        mixer.phi.weight = Parameter(np.zeros((8, 8)))
-        mixer.phi.bias = Parameter(np.zeros((1, 8)))
+        mixer.dynamic_alpha_fn = Parameter(np.zeros((4, 3)))
+        mixer.dynamic_beta_fn = Parameter(np.zeros((4,)))
         h = self.rng.standard_normal((1, 2, 2, 4))
         u = mixer.forward_pre(h)
         self.assertTrue(np.allclose(u, h.mean(axis=2)))
@@ -110,6 +111,37 @@ class TestStreamMixer(RecurloopTestCase):
         out = mixer.forward_post(h, y)
         self.assertTrue(np.allclose(out[:, :, 0], h[:, :, 0] + y))
         self.assertTrue(np.allclose(out[:, :, 1], h[:, :, 1] + y))
+
+
+class TestInjection(RecurloopTestCase):
+    def test_numeric_gradients(self):
+        injection = layers.Injection(8)
+        x = self.rng.standard_normal((2, 3, 2, 8))
+        p = self.rng.standard_normal((2, 3, 2, 8))
+        dz = self.rng.standard_normal((2, 3, 2, 8))
+
+        def loss():
+            return float(np.sum(injection(x, p) * dz))
+
+        injection(x, p)
+        dx, dp, dw, _ = injection.backward(dz)
+        self.assertAlmostEqual(
+            dx[0, 1, 1, 2], numeric_grad(loss, x, (0, 1, 1, 2)), places=6)
+        self.assertAlmostEqual(
+            dp[1, 2, 0, 3], numeric_grad(loss, p, (1, 2, 0, 3)), places=6)
+        for name in ('dt_bias', 'A_log', 'B'):
+            param = dict(injection.named_parameters())[name]
+            index = tuple(min(1, s - 1) for s in param.shape)
+            self.assertAlmostEqual(
+                dw[name][index], numeric_grad(loss, param, index),
+                places=6, msg=name)
+
+    def test_initial_decay(self):
+        # dt starts at 0.1 and A_log at 0, so decay is exp(-0.1).
+        injection = layers.Injection(4)
+        x = np.ones((1, 1, 2, 4))
+        out = injection(x, np.zeros((1, 1, 2, 4)))
+        self.assertTrue(np.allclose(out, np.exp(-0.1)))
 
 
 class TestRecurloopModel(RecurloopTestCase):
@@ -134,7 +166,7 @@ class TestRecurloopModel(RecurloopTestCase):
         self.assertEqual(set(dw) | set(db),
                          {name for name, _ in model.named_parameters()})
 
-    def test_numeric_gradient_decay_and_readout(self):
+    def test_numeric_gradient_injection_and_readout(self):
         model = self.small_model()
         tokens = self.rng.integers(0, 40, (1, 5))
         dz = self.rng.standard_normal((1, 5, 40))
@@ -144,7 +176,8 @@ class TestRecurloopModel(RecurloopTestCase):
 
         model(tokens, num_passes=2)
         dw, _ = model.backward(dz)
-        for name in ('decay_raw', 'readout_mix'):
+        for name in ('injection.dt_bias', 'injection.A_log',
+                     'injection.B', 'readout.weight'):
             param = dict(model.named_parameters())[name]
             index = tuple(0 for _ in param.shape)
             self.assertAlmostEqual(
@@ -177,11 +210,23 @@ class TestRecurloopModel(RecurloopTestCase):
         # even with cross-token feedback (feedback flows forward).
         self.assertTrue(np.allclose(logits_a[:, :-1], logits_b[:, :-1],
                                     atol=1e-10))
-        # A feedback mask of zeros makes pass 2 identical to pass 1.
+        # A feedback mask of zeros makes pass 2 identical to pass 1
+        # when both passes share the same core initial state.
         mask = np.zeros((1, 6, 1))
-        masked = model(tokens, num_passes=2, feedback_mask=mask)
-        single = model(tokens, num_passes=1)
+        init = model.sample_initial_state(
+            (1, 6, 16), rng=np.random.default_rng(0))
+        masked = model(tokens, num_passes=2, feedback_mask=mask,
+                       initial_states=init)
+        single = model(tokens, num_passes=1, initial_states=init)
         self.assertTrue(np.allclose(masked, single, atol=1e-10))
+        # Boundary mask: zero at position 0, at a begin token, and
+        # after an end token (official previous-EOS rule plus our
+        # begin-token rule for packed documents). Attention still
+        # crosses boundaries; only the feedback is cut.
+        boundary_tokens = np.array([[0, 5, 6, 0, 7, 4, 8, 9]])
+        mask = model._boundary_mask(boundary_tokens)
+        self.assertEqual(mask[0, :, 0].tolist(),
+                         [0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0])
 
     def test_state_dict_roundtrip_and_generate(self):
         model = self.small_model()
