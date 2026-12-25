@@ -44,6 +44,7 @@ class TrainConfig:
     save_every: int = 500
     seed: int = 0
     smoke: bool = False
+    benchmark: bool = False  # measure speed only; never checkpoint
     compile: bool = True          # torch.compile on CUDA
     compile_mode: str = 'default'  # or 'reduce-overhead' (CUDA graphs)
     log_every: int = 50
@@ -365,8 +366,9 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
             history['val'].append([step, val_loss])
             log(f'step {step} val log ppl {val_loss:.4f}')
             model.train()
-        if rank == 0 and (step % train_config.save_every == 0
-                          or step == train_config.max_steps):
+        if rank == 0 and not train_config.benchmark and (
+                step % train_config.save_every == 0
+                or step == train_config.max_steps):
             blocks_consumed = step * train_config.batch_size \
                 * train_config.grad_accum * world_size
             save_checkpoint(

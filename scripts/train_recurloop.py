@@ -128,7 +128,8 @@ def main() -> None:
         compile_mode=args.compile_mode,
         log_every=5 if benchmark else 50,
         eval_every=10 ** 9 if benchmark else 500,
-        save_every=10 ** 9 if benchmark else 500)
+        save_every=10 ** 9 if benchmark else 500,
+        benchmark=benchmark)
     train(model_config, train_config,
           resume=not args.no_resume and not benchmark)
 

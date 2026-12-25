@@ -186,6 +186,45 @@ class TestRecurloopTorchEquivalence(unittest.TestCase):
                                return_value=True):
             require_cuda_for_distributed(2)
 
+    def test_benchmark_run_writes_no_checkpoint(self):
+        # Regression: benchmark mode sets save_every huge, but the
+        # final-step save still wrote latest.pt, which then blocked
+        # the real run with a fingerprint mismatch after a config
+        # change. A benchmark must leave the output dir untouched.
+        from torch_impl.data import prepare_shards, train_tokenizer
+        from torch_impl.model import RecurloopConfig
+        from torch_impl.train import TrainConfig, train
+
+        texts = [
+            '한국의 수도는 서울이며 한강이 도시를 가로질러 흐른다. ',
+            '고양이는 작은 포유동물로 날카로운 발톱과 뛰어난 균형 감각을 '
+            '가지고 있다. ',
+            '물은 섭씨 백 도에서 끓고 영 도에서 언다. ',
+        ] * 200
+        with tempfile.TemporaryDirectory() as directory:
+            tokenizer_path = os.path.join(directory, 'tokenizer.json')
+            train_tokenizer(iter(texts), tokenizer_path, vocab_size=1024)
+            from torch_impl.data import load_tokenizer
+            tokenizer = load_tokenizer(tokenizer_path)
+            data_dir = os.path.join(directory, 'data')
+            prepare_shards(iter(texts), tokenizer, data_dir,
+                           max_tokens=200_000, val_tokens=5_000,
+                           shard_tokens=50_000, source='test',
+                           tokenizer_path=tokenizer_path)
+            output_dir = os.path.join(directory, 'ckpt')
+            config = RecurloopConfig(
+                vocab_size=tokenizer.get_vocab_size(), embed_dim=32,
+                num_heads=4, prelude_layers=1, core_layers=1,
+                coda_layers=1, hidden_dim=64, core_iterations=2)
+            train_config = TrainConfig(
+                data_dir=data_dir, output_dir=output_dir, seq_len=32,
+                batch_size=2, grad_accum=1, max_steps=3,
+                warmup_steps=1, eval_every=10 ** 9,
+                save_every=10 ** 9, benchmark=True, compile=False)
+            train(config, train_config, resume=False, log=lambda *a: None)
+            self.assertFalse(
+                os.path.exists(os.path.join(output_dir, 'latest.pt')))
+
 
 if __name__ == '__main__':
     unittest.main()
