@@ -1,6 +1,6 @@
 # Python으로 Recurloop Transformer 바닥부터 구현하기 (수직 루프 + 수평 피드백 + XSA)
 
-> Huginn은 깊이 방향으로만 반복합니다. 같은 core를 여러 번 돌리고, 다음 토큰을 예측하면 정제된 상태는 버려집니다. Recurloop Transformer(Feng et al., arXiv:2612.03907)는 여기에 토큰 방향 루프를 더합니다. 위치 $t-1$의 최종 상태를 위치 $t$의 입력으로 되돌려 보내는 것입니다. 이번 글에서는 이 구조를 hcrot(NumPy/MLX, 수동 backward)에 구현하고, Kaggle GPU 학습용 PyTorch 미러와 가중치 변환까지 정리합니다.
+> Huginn은 깊이 방향으로만 반복합니다. 같은 core를 여러 번 돌리고, 다음 토큰을 예측하면 정제된 상태는 버려집니다. Recurloop Transformer(Feng et al., arXiv:2612.03907)는 여기에 토큰 방향 루프를 더합니다. 위치 $t-1$의 최종 상태를 위치 $t$의 입력으로 되돌려 보내는 것입니다. 이번 글에서는 이 구조를 hcrot(NumPy/MLX, 수동 backward)에 구현하고, Kaggle GPU 학습용 PyTorch 미러와 가중치 변환까지 정리합니다. 구조는 논문과 저자 공개 추론 코드(github.com/zgcagi/Recurloop)의 수식을 따라 정렬했고, 코드는 복사하지 않고 재구현했습니다(공식 레포에는 라이선스 표기가 없습니다). XSA만 우리 추가입니다.
 
 ## 왜 단순 결합은 실패하는가
 
@@ -18,95 +18,121 @@ $a_t = s(e_t)\,\mathrm{RMSNorm}((U h_{t-1}) \odot g_t)$
 
 $b_t = [e_t,\; e_t + \alpha a_t]$, $\alpha = 0.3$
 
-$s(e_t)$는 $e_t$의 RMS로, 피드백 벡터가 임베딩과 같은 스케일을 갖게 합니다. gradient는 $s(e_t)$를 상수(detached)로 취급합니다. 피드백은 시퀀스 시작과 문서 경계(`<|begin_text|>` 위치)에서 0으로 만듭니다.
+두 RMSNorm은 공식 구현처럼 가중치가 없고 $\epsilon = 10^{-5}$입니다. $s(e_t)$는 $e_t$의 RMS로 피드백 벡터가 임베딩과 같은 스케일을 갖게 하며, gradient도 공식 구현처럼 detach하지 않고 흘립니다. 임베딩 스케일은 공식대로 1.0입니다($\sqrt{d}$ 배율 없음).
 
-## Prelude–Core–Coda와 Parcae decay
+피드백은 문서 경계에서 0으로 만듭니다. 공식 규칙은 "이전 토큰이 EOS"이고, 여기에 packed 문서 경계를 표시하는 `<|begin_text|>` 위치에서도 0으로 만드는 규칙을 더했습니다. 위치 0도 항상 0입니다. pass 1은 피드백 모듈 자체를 건너뛰어 두 번째 스트림이 $e_t$ 그대로입니다.
 
-$X = \mathrm{Prelude}(B)$
+## Prelude–Core–Coda, 무작위 초기 상태와 결합 주입
 
-$H^{(r+1)} = \mathrm{Core}(D \odot H^{(r)} + J(X))$
+$X = \mathrm{Prelude}(B)$, $P = \mathrm{ln\_prelude}(X)$
 
-$h = \mathrm{Readout}(H^{(T)})$
+Core는 prelude 출력이 아니라 무작위 초기 상태에서 시작합니다.
 
-$D$는 Parcae의 채널별 decay로, $D = \exp(-\mathrm{softplus}(\theta_D))$로 파라미터화해 $(0, 1)$ 안에 머물게 합니다. 초기값 $\theta_D = -2.2$이면 $D \approx 0.90$입니다. $J$는 입력 재주입 투영(Linear), Readout은 두 스트림의 softmax 가중합 뒤 공유 `ln_f`와 coda를 거칩니다. 최종 hidden $h$가 다음 위치 피드백의 원천이자 tied embedding head의 입력입니다.
+$s_0 \sim \mathrm{trunc\_normal}(0, \sqrt{2/(5d)}, \pm 3\sigma)$, $H^{(0)} = [s_0, s_0]$
 
-attention은 Huginn에서 가져온 RoPE + sandwich norm 블록에 XSA(exclusive self attention)를 기본으로 켠 형태를 그대로 씁니다. 각 head 출력에서 자기 value 벡터 방향 성분을 제거합니다.
+prelude 정보는 매 core iteration의 결합 decay/주입으로만 들어갑니다(Parcae/Mamba식 이산화).
+
+$\Delta t = \mathrm{softplus}(\theta_{\Delta t})$
+
+$H \leftarrow H \odot \exp(-\Delta t \cdot e^{A_{\log}}) + \Delta t \cdot (P B^\top)$
+
+$H^{(r+1)} = \mathrm{Core}(\mathrm{Inject}(H^{(r)}, P))$
+
+decay와 주입 스케일이 같은 $\Delta t$로 결합돼 있어, 채널마다 "얼마나 잊고 얼마나 받을지"가 한 파라미터로 정해집니다. 초기값은 공식 체크포인트에서만 알 수 있어 우리 선택으로 $\Delta t = 0.1$, $A_{\log} = 0$에서 시작합니다(초기 decay $e^{-0.1} \approx 0.90$).
+
+Readout은 공식 구조를 따릅니다. core 출력 스트림에 $C$ 행렬을 적용하고, 2-스트림 그대로 coda 블록(Dynamic HC 포함)을 통과시킨 뒤 스트림을 합산하고 `ln_f`를 한 번 적용합니다.
+
+$h = \mathrm{ln\_f}(\sum_i \mathrm{Coda}(C H^{(T)})_i)$
+
+최종 hidden $h$가 다음 위치 피드백의 원천이자 tied embedding head의 입력입니다.
+
+초기 상태 시드는 공식 프로토콜을 따릅니다: `42 + 100003*update + 101*rank + 1009*pass_index`. 학습 스텝마다 새 상태를 보되, 평가(`update=0`)는 결정적입니다. 생성에서는 프롬프트 길이만큼 한 번 샘플링하고 토큰이 늘 때마다 한 열씩 확장해 이전 위치의 상태를 고정합니다.
+
+## 블록 내부
+
+블록은 공식대로 pre-norm만 씁니다(sandwich norm 아님). attention은 bias가 없고, 인접 쌍(interleaved) RoPE 뒤에 가중치 없는 QK RMSNorm을 적용합니다. MLP는 $\mathrm{proj}(\mathrm{relu}(\mathrm{fc}(x))^2 \cdot 0.5)$입니다. 여기에 우리 추가인 XSA(exclusive self attention)를 기본으로 켭니다. 각 head 출력에서 자기 value 벡터 방향 성분을 제거합니다.
 
 $z = y - \frac{\langle y, v\rangle}{\lVert v\rVert^2} v$
 
 ## Dynamic Hyper-Connections
 
-두 스트림은 모든 attention/MLP sublayer 앞뒤에서 Dynamic HC로 섞입니다. 계수는 입력 의존적으로 생성됩니다.
+두 스트림은 모든 attention/MLP sublayer 앞뒤에서 Dynamic HC 라우터로 섞입니다. 계수 생성은 공식 파라미터화를 따릅니다. 스트림별 LayerNorm을 적용한 $Z$에 대해
 
-$c = \alpha_{hc} \tanh(\Phi\,\mathrm{RMSNorm}(\mathrm{flatten}(H))) + b_{hc}$
+$A = A_{\mathrm{static}} + \alpha_{\mathrm{scale}} \tanh(Z \Phi_\alpha)$, $A \in \mathbb{R}^{2 \times 3}$
 
-$c$를 $\mathrm{pre}$(2), $\mathrm{post}$(2), $\mathrm{res}$(2×2)로 나눠 sublayer는 $u = \sum_i \mathrm{pre}_i H_i$를 읽고, 출력 $y$는 $H'_i = \sum_j \mathrm{res}_{ij} H_j + \mathrm{post}_i y$로 기록됩니다. 정적 기준값 $b_{hc}$는 항등 잔차 연결($\mathrm{pre} = [0.5, 0.5]$, $\mathrm{post} = [1, 1]$, $\mathrm{res} = I$)에서 시작합니다.
+$b = b_{\mathrm{static}} + \beta_{\mathrm{scale}} \tanh(Z \Phi_\beta)$, $b \in \mathbb{R}^2$
 
-수동 backward는 계수 생성 경로까지 포함합니다. $d\mathrm{post}$, $d\mathrm{res}$, $d\mathrm{pre}$를 모으고 $\tanh$와 RMSNorm을 거쳐 $\Phi$, $\alpha_{hc}$, $b_{hc}$의 기울기를 구합니다. 수치 기울기 검사로 검증했습니다.
+읽기는 $Y = A^\top H$($Y_0$가 sublayer 입력, $Y_1, Y_2$가 잔차 스트림), 쓰기는 $Y_{1:} + b_i \cdot \mathrm{update}$입니다. 정적 항과 스칼라 스케일 tanh 동적 항이 분리돼 있고, 계수는 스트림별로 생성됩니다.
+
+초기화는 공식 체크포인트에서만 알 수 있어 우리 선택입니다. $A_{\mathrm{static}}$은 평균 읽기 + 항등 잔차, $b_{\mathrm{static}} = 1$, 동적 투영은 작은 값, 동적 스케일은 0.01에서 시작해 평범한 잔차 블록 근처에서 학습을 시작합니다.
+
+수동 backward는 계수 생성 경로까지 포함합니다. $dA$, $db$를 모으고 $\tanh$와 LayerNorm을 거쳐 정적 항, 동적 투영, 스케일의 기울기를 구합니다. 수치 기울기 검사로 검증했습니다.
 
 ## Multi-pass 스케줄과 truncated backprop
 
-학습은 7번의 K=2 스텝과 1번의 K=3 스텝을 반복합니다. pass 1은 피드백이 0이고, pass $k > 1$은 pass $k-1$의 최종 hidden을 한 칸 밀어 피드백으로 받습니다. loss는 pass 2부터 적용하므로 pass 1은 피드백 경로의 gradient로만 모양이 잡힙니다. Core 반복의 backward는 마지막 4회로 자릅니다(truncated). 경계 상태는 detach하되 입력 재주입 $J(X)$ 경로는 살아 있어 Prelude도 gradient를 받습니다.
+학습은 7번의 K=2 스텝과 1번의 K=3 스텝을 반복합니다. pass 1은 피드백이 0이고, pass $k > 1$은 pass $k-1$의 최종 hidden을 한 칸 밀어 피드백으로 받습니다. loss는 pass 2부터 적용하므로 pass 1은 피드백 경로의 gradient로만 모양이 잡힙니다. Core 반복의 backward는 마지막 4회로 자릅니다(truncated). 경계 상태는 detach하되 주입 경로($P$, $B$, $\Delta t$, $A_{\log}$)는 살아 있어 Prelude도 gradient를 받습니다.
 
 추론 생성은 full recompute입니다. 새 토큰마다 전체 접두사를 모든 pass로 다시 돌리므로 위치 $t$는 항상 학습 때와 같은 피드백을 받습니다. KV 캐시는 pass별로 따로 필요해 아직 넣지 않았습니다.
 
 ## 0.1B 설정과 파라미터 수
 
-Kaggle T4 x2 학습을 목표로 정한 기본값입니다.
+공식 113M 설정($d=1024$, vocab 32,768, stage depth 2, core depth 8)에서 vocab만 한국어 16,384로 줄인 기본값입니다.
 
 | 항목 | 값 |
 |---|---|
 | vocab | 16,384 |
 | embed_dim | 1,024 |
-| heads | 16 |
+| heads | 8 (head_dim 128) |
 | (prelude, core, coda) | (2, 2, 2) |
-| MLP hidden | 2,816 |
-| core iterations $T$ | 4 |
+| MLP hidden | 4,096 ($4d$) |
+| core iterations $T$ | 8 |
 | feedback strength | 0.3 |
+| norm eps | $10^{-5}$ |
 
 파라미터 계산은 다음과 같습니다.
 
 - 임베딩: $16384 \times 1024 = 16{,}777{,}216$
-- RecurBlock 1개: attention $4 \cdot 1024^2 + 2 \cdot 1024 = 4{,}196{,}352$, MLP $3 \cdot 1024 \cdot 2816 = 8{,}650{,}752$, norm 4,096, Dynamic HC 믹서 2개 32,816 → 합계 12,884,016
-- SandwichBlock(coda) 1개: 12,851,200
-- 피드백 게이트: $2 \cdot 1024^2 + 2 \cdot 1024 = 2{,}099{,}200$
-- 주입 투영 $1024^2 = 1{,}048{,}576$, decay·readout·`ln_f` 3,074
+- 블록 1개: attention $4 \cdot 1024^2 = 4{,}194{,}304$, MLP $2 \cdot 1024 \cdot 4096 = 8{,}388{,}608$, norm 2,048, Dynamic HC 라우터 2개 12,308 → 합계 12,597,268
+- 블록 6개(prelude/core/coda 각 2): 75,583,608
+- 피드백 게이트 $2 \cdot 1024^2 = 2{,}097{,}152$, 주입 $B$와 $\Delta t$·$A_{\log}$ 1,050,624, readout $C$ 1,048,576, `ln_prelude`·`ln_f` 2,048
 
-총합은 **97,166,530개(약 0.097B)**입니다.
+총합은 **96,559,224개(약 0.0966B)**입니다.
 
 ## PyTorch 미러와 가중치 변환
 
-학습은 Kaggle GPU에서 PyTorch로 합니다(`torch_impl/`). 구조·파라미터 이름·수식은 hcrot와 동일하고, Linear 가중치 레이아웃만 다릅니다(PyTorch `(out, in)`, hcrot `(in, out)`). `torch_impl/convert.py`가 전치해 npz로 내보내고, 같은 가중치에서 두 구현의 logits와 전 파라미터 gradient가 일치하는지 테스트로 고정했습니다.
+학습은 Kaggle GPU에서 PyTorch로 합니다(`torch_impl/`). 구조·파라미터 이름·수식은 hcrot와 동일하고, Linear 가중치 레이아웃만 다릅니다(PyTorch `(out, in)`, hcrot `(in, out)`). 공식 레이아웃으로 저장하는 파라미터(주입 $B$, 라우터 동적 투영)는 전치하지 않습니다. `torch_impl/convert.py`가 변환해 npz로 내보내고, 같은 가중치와 같은 초기 상태에서 두 구현의 logits와 전 파라미터 gradient가 일치하는지 테스트로 고정했습니다.
 
 데이터는 `eliceai/korean-fineweb-edu-demo`(FineWeb-Edu 한국어 번역, 약 9.5B 토큰)를 스트리밍해 토큰 예산만큼만 샤드로 만듭니다. 토크나이저는 hcrot와 같은 특수 토큰 8개를 예약한 16,384 BPE입니다. 학습 배치는 겹치지 않는 블록의 epoch 순열이라 토큰이 epoch당 정확히 한 번씩 나오고, 체크포인트에는 설정 지문(fingerprint)이 들어 있어 다른 구조·데이터 순서로 재개하는 것을 거부합니다.
 
 ## Kaggle 학습 계획
 
-연산량 추정: pass당 블록 적용은 prelude 2 + core $4 \times 2$ + coda 2 = 12회, 평균 pass 2.125회라 토큰당 약 25.5 블록-토큰입니다. forward 약 0.66 GFLOP/token, 학습(forward+backward) 약 2.1 GFLOP/token으로 추정합니다(attention 항 포함, 근사).
+공식 core depth $T = 8$을 유지하면 연산량이 이전 $T = 4$ 설정보다 약 1.7배 늘어납니다. pass당 블록 적용은 prelude 2 + core $8 \times 2$ + coda 2 = 20회, 평균 pass 2.125회라 토큰당 약 42.5 블록-토큰입니다. forward 약 1.2 GFLOP/token, 학습(forward+backward) 약 3.5 GFLOP/token으로 추정합니다(attention 항 포함, 근사).
 
-T4 x2의 fp16 peak는 합쳐 약 130 TFLOPS입니다. T4는 Turing이라 bf16 텐서 코어가 없어 fp16 + GradScaler를 씁니다(Ampere 이상에서는 bf16). 실효 MFU를 15–25%로 잡으면 처리량은 **초당 약 9,000–15,000 토큰**으로 추정됩니다. 이 추정은 실측이 아니며, 첫 세션에서 실제 tokens/s를 확인해야 합니다.
+T4 x2의 fp16 peak는 합쳐 약 130 TFLOPS입니다. T4는 Turing이라 bf16 텐서 코어가 없어 fp16 + GradScaler를 씁니다(Ampere 이상에서는 bf16). 실효 MFU를 15–25%로 잡으면 처리량은 **초당 약 5,600–9,300 토큰**으로 추정됩니다. 이 추정은 실측이 아니며, 첫 세션에서 실제 tokens/s를 확인해야 합니다.
 
-- 1B 토큰(약 10 tokens/parameter): 약 18–31시간. Kaggle 주 30 GPU시간·세션 12시간 제한 안에서 2–3 세션으로 나눠 돌리는 규모입니다.
-- 2B 토큰: 약 37–62시간으로 주간 쿼터를 넘기 쉽습니다. 1B 결과를 보고 결정하는 편이 안전합니다.
+- 1B 토큰(약 10 tokens/parameter): 약 30–50시간. Kaggle 주 30 GPU시간 쿼터를 넘길 수 있어 1–2주에 걸쳐 세션을 나눠야 합니다.
+- 처리량이 추정 하한에 가까우면 토큰 예산을 줄이는 편이 낫습니다. 단, 예산이 LR 스케줄 지평을 정하므로 학습 초반에 결정해야 합니다.
+- $T$를 줄이면 처리량은 늘지만 공식 구조에서 멀어집니다. 기본값은 공식대로 8로 두고, 조정은 실측 뒤에 합니다.
 
 유효 배치 32,768 토큰(16/GPU × grad accum 2 × 2 GPU × seq 512)이면 1B 토큰은 30,518 스텝입니다. 체크포인트는 500 스텝마다 원자적으로 저장합니다. 세션이 끝나면 `/kaggle/working`이 초기화되므로, 닫기 전에 체크포인트를 Dataset으로 저장하거나 다운로드해야 합니다. 토크나이저와 데이터 샤드(약 2GB)도 함께 저장해 두면 다음 세션에서 데이터 준비를 반복하지 않아도 됩니다.
 
-## 논문과의 차이 (명시적 선택)
+## 논문과의 차이 (남은 명시적 선택)
 
-공식 코드(github.com/zgcagi/Recurloop)를 복사하지 않았고, 논문이 고정하지 않은 부분은 아래처럼 정했습니다. PyTorch 미러도 같은 선택을 쓰므로 두 구현끼리는 정확히 일치합니다.
+구조는 공식 수식을 따르지만, 아래는 공식 코드에서 확인할 수 없거나 규모에 맞춰 조정한 부분입니다. PyTorch 미러도 같은 선택을 쓰므로 두 구현끼리는 정확히 일치합니다.
 
-- Dynamic HC 계수 생성은 Hyper-Connections 형태($\alpha \tanh(\Phi\,\mathrm{RMSNorm}(\cdot)) + b$)로 구현했습니다. 공식 구현의 세부 스케일링과 다를 수 있습니다.
-- Readout은 두 스트림의 softmax 가중합 + 공유 `ln_f` + coda입니다.
-- 입력 재주입 $J$는 스트림 공유 Linear이고, Core 초기 상태는 $H = X$입니다.
-- HC 혼합 뒤 스트림별 sandwich RMSNorm을 적용합니다.
-- $T = 4$로 논문의 큰 설정보다 작게 잡았습니다(Kaggle 연산 예산).
+- XSA는 논문에 없는 우리 추가입니다.
+- 가중치 초기화(Takase식), 라우터 정적 항·동적 스케일 초기값, 주입 $\Delta t = 0.1$·$A_{\log} = 0$ 시작값은 공식 학습 코드가 없어 우리 선택입니다.
+- RoPE base는 공식 체크포인트 버퍼(`freqs_cis`)에서 확인할 수 없어 50,000을 유지합니다. QK norm의 eps는 $10^{-6}$으로 고정했습니다.
+- vocab 16,384, context 512는 한국어 데이터와 Kaggle 예산에 맞춘 계수 조정입니다(공식 113M은 vocab 32,768, context 2,048, 10B 토큰 학습).
+- 피드백 경계는 공식의 이전 EOS 규칙에 `<|begin_text|>` 규칙을 더했습니다(packed 문서 경계).
+- 생성은 pass별 KV 캐시 대신 full recompute입니다. 수식은 같고 속도만 다릅니다.
 
 ## 검증
 
-- 수치 기울기: 피드백 게이트($G$, $U$, norm), Dynamic HC 믹서($\Phi$, $\alpha$, $b$, 입력, sublayer 출력), decay·readout 파라미터.
-- PyTorch 동등성: 같은 가중치에서 logits 최대 오차와 전 파라미터 gradient 최대 오차를 테스트로 고정.
+- 수치 기울기: 피드백 게이트($G$, $U$, 입력 $e$ 포함), Dynamic HC 라우터(정적 항, 동적 투영, 스케일, LayerNorm, 입력, sublayer 출력), 주입($\Delta t$, $A_{\log}$, $B$, 입력, $P$), readout $C$.
+- PyTorch 동등성: 같은 가중치·같은 초기 상태에서 logits 최대 오차와 전 파라미터 gradient 최대 오차를 테스트로 고정.
 - MLX 패리티: 동일 가중치로 NumPy/MLX forward·backward 비교(Linux CPU MLX 기준).
-- 성질: 인과성(마지막 토큰 변경이 이전 logits에 무영향), 피드백 마스크 0이면 pass 2 = pass 1, state_dict 왕복, 변환 왕복, epoch exactly-once와 재개 위치.
+- 성질: 인과성(마지막 토큰 변경이 이전 logits에 무영향), 피드백 마스크 0이면 같은 초기 상태에서 pass 2 = pass 1, 경계 마스크 규칙, state_dict 왕복, 변환 왕복, epoch exactly-once와 재개 위치.
 
 ## 코드
 
