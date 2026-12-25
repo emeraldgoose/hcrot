@@ -99,6 +99,20 @@ class TestRecurloopTorchEquivalence(unittest.TestCase):
         self.assertEqual([passes_for_step(i) for i in range(9)],
                          [2, 2, 2, 2, 2, 2, 2, 3, 2])
 
+    def test_distributed_without_cuda_fails_clearly(self):
+        from unittest import mock
+
+        from torch_impl.train import require_cuda_for_distributed
+
+        with mock.patch.object(torch.cuda, 'is_available',
+                               return_value=False):
+            require_cuda_for_distributed(1)  # single process: CPU is fine
+            with self.assertRaisesRegex(RuntimeError, 'GPU T4 x2'):
+                require_cuda_for_distributed(2)
+        with mock.patch.object(torch.cuda, 'is_available',
+                               return_value=True):
+            require_cuda_for_distributed(2)
+
 
 if __name__ == '__main__':
     unittest.main()

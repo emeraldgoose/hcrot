@@ -154,6 +154,22 @@ def evaluate(model, blocks: EpochBlocks, batch_size: int,
     return total / batches
 
 
+def require_cuda_for_distributed(world_size: int) -> None:
+    """Fail clearly when torchrun DDP is launched without CUDA.
+
+    On Kaggle this usually means the notebook accelerator is still
+    set to None/CPU, so the session has a CPU-only torch build and
+    ``torch.cuda.set_device`` dies with an opaque AttributeError.
+    """
+    if world_size > 1 and not torch.cuda.is_available():
+        raise RuntimeError(
+            'distributed training (WORLD_SIZE > 1) requires CUDA, but '
+            'torch.cuda.is_available() is False. On Kaggle, set the '
+            'notebook Accelerator to GPU T4 x2 and restart the session '
+            '(Run > Restart session), then rerun. Check with '
+            'torch.cuda.is_available() and torch.cuda.device_count().')
+
+
 def train(model_config: RecurloopConfig, train_config: TrainConfig,
           resume: bool = True, log=print) -> dict:
     """Run pretraining; returns the final history dict."""
@@ -163,6 +179,7 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
     rank = int(os.environ.get('RANK', '0'))
     local_rank = int(os.environ.get('LOCAL_RANK', '0'))
     distributed = world_size > 1
+    require_cuda_for_distributed(world_size)
     if distributed:
         torch.cuda.set_device(local_rank)
         device = torch.device('cuda', local_rank)
