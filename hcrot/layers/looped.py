@@ -17,15 +17,16 @@ blocks) exist exactly once:
   onward, backpropagation truncated to the last four Core
   iterations).
 
-The Dynamic HC coefficient generator follows the Hyper-Connections
-form ``H' = H_res H + H_post^T F(H_pre H)`` with input-dependent
-coefficients ``alpha * tanh(Phi RMSNorm(flatten(H))) + base``. The
-official Recurloop code was not copied; where the paper does not pin
-down a detail (readout mixing, injection projection, sandwich norms
-after HC mixing), this implementation makes one explicit choice and
-the PyTorch mirror in ``torch_impl`` uses exactly the same choice, so
-the two implementations are equivalent even where they may differ
-from the paper. Deviations are listed in ``docs/recurloop.md``.
+The Recurloop structure follows the paper and the authors' released
+inference code, reimplemented from the formulas (the official code
+has no license and was not copied): official Dynamic HC router
+parameterization, random core initial state with coupled
+decay/injection, ``C`` readout through a two-stream coda, pre-norm
+blocks with relu-squared MLP, interleaved RoPE and QK norm. XSA is
+our addition. Remaining deviations (initialization details, RoPE
+base, scale coefficients for the ~0.1B configuration) are listed in
+``docs/recurloop.md``; the PyTorch mirror in ``torch_impl`` uses
+exactly the same formulas.
 """
 
 import math
@@ -40,7 +41,7 @@ from hcrot.utils import masked_fill
 from .layer import Embedding, Linear
 from .mlp import SwiGLU
 from .module import Module, ModuleList, Parameter
-from .norm import RMSNorm
+from .norm import LayerNorm, RMSNorm
 from .rope import RotaryEmbedding
 
 
@@ -64,7 +65,10 @@ class CausalSelfAttention(Module):
                  num_heads: int,
                  max_seq_len: Optional[int] = None,
                  rope_base: float = 50000.0,
-                 exclusive: bool = True
+                 exclusive: bool = True,
+                 qk_bias: bool = True,
+                 qk_norm: bool = False,
+                 rope_interleaved: bool = False
         ) -> None:
         super().__init__()
         if embed_dim % num_heads != 0:
@@ -75,16 +79,21 @@ class CausalSelfAttention(Module):
         if self.head_dim % 2 != 0:
             raise ValueError('head_dim must be even for RoPE')
 
-        self.q_proj = Linear(embed_dim, embed_dim, bias=True)
-        self.k_proj = Linear(embed_dim, embed_dim, bias=True)
+        self.q_proj = Linear(embed_dim, embed_dim, bias=qk_bias)
+        self.k_proj = Linear(embed_dim, embed_dim, bias=qk_bias)
         self.v_proj = Linear(embed_dim, embed_dim, bias=False)
         self.out_proj = Linear(embed_dim, embed_dim, bias=False)
-        # Start from zero query/key biases, as in the original Huginn.
-        self.q_proj.bias = Parameter(np.zeros((1, embed_dim)))
-        self.k_proj.bias = Parameter(np.zeros((1, embed_dim)))
+        if qk_bias:
+            # Start from zero query/key biases, as in the original Huginn.
+            self.q_proj.bias = Parameter(np.zeros((1, embed_dim)))
+            self.k_proj.bias = Parameter(np.zeros((1, embed_dim)))
 
         self.exclusive = exclusive
-        self.rope = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len, base=rope_base)
+        # Recurloop applies a weightless RMSNorm to q/k after RoPE.
+        self.qk_norm = qk_norm
+        self.rope = RotaryEmbedding(
+            self.head_dim, max_seq_len=max_seq_len, base=rope_base,
+            interleaved=rope_interleaved)
         self.scale = 1 / math.sqrt(self.head_dim)
 
         self.q = None
@@ -116,6 +125,13 @@ class CausalSelfAttention(Module):
 
         self.q = self.rope(self._split_heads(self.q_proj(x)), start_pos=start_pos)
         self.k = self.rope(self._split_heads(self.k_proj(x)), start_pos=start_pos)
+        if self.qk_norm:
+            self._q_inv_rms = 1 / np.sqrt(
+                np.mean(self.q ** 2, axis=-1, keepdims=True) + 1e-6)
+            self._k_inv_rms = 1 / np.sqrt(
+                np.mean(self.k ** 2, axis=-1, keepdims=True) + 1e-6)
+            self.q = self.q * self._q_inv_rms
+            self.k = self.k * self._k_inv_rms
         self.v = self._split_heads(self.v_proj(x))
 
         scores = (self.q @ self.k.swapaxes(-1, -2)) * self.scale
@@ -176,14 +192,25 @@ class CausalSelfAttention(Module):
         d_q = d_scores @ self.k
         d_k = d_scores.swapaxes(-1, -2) @ self.q
 
+        if self.qk_norm:
+            # Weightless RMSNorm backward for q and k.
+            d_q = self._q_inv_rms * (
+                d_q - self.q * np.mean(d_q * self.q, axis=-1, keepdims=True))
+            d_k = self._k_inv_rms * (
+                d_k - self.k * np.mean(d_k * self.k, axis=-1, keepdims=True))
+
         # RoPE backward is the inverse rotation.
         d_q = self.rope.backward(d_q, start_pos=self._last_start_pos)
         d_k = self.rope.backward(d_k, start_pos=self._last_start_pos)
 
         dx_q, q_dw, q_db = self.q_proj.backward(self._merge_heads(d_q))
-        dw['q_proj.weight'], db['q_proj.bias'] = q_dw, q_db
+        dw['q_proj.weight'] = q_dw
+        if q_db is not None:
+            db['q_proj.bias'] = q_db
         dx_k, k_dw, k_db = self.k_proj.backward(self._merge_heads(d_k))
-        dw['k_proj.weight'], db['k_proj.bias'] = k_dw, k_db
+        dw['k_proj.weight'] = k_dw
+        if k_db is not None:
+            db['k_proj.bias'] = k_db
         dx_v, v_dw, _ = self.v_proj.backward(self._merge_heads(d_v))
         dw['v_proj.weight'] = v_dw
 
@@ -643,72 +670,87 @@ def _softplus(x):
     return np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0)
 
 
+def _rms_norm_weightless(x, eps):
+    """RMSNorm without affine weight, as in the official feedback."""
+    return x / np.sqrt(np.mean(x ** 2, axis=-1, keepdims=True) + eps)
+
+
 class StreamMixer(Module):
-    """Dynamic Hyper-Connections mixing for two residual streams.
+    """Dynamic Hyper-Connections router for two residual streams.
 
-    Given streams ``H`` of shape ``(..., 2, D)`` the mixer computes
-    input-dependent coefficients
+    Follows the official Recurloop router parameterization. With
+    streams ``H`` of shape ``(..., 2, D)`` and ``Z = LayerNorm(H)``
+    applied per stream, the coefficients are
 
-        c = alpha * tanh(Phi RMSNorm(flatten(H))) + base
+        A = static_alpha + alpha_scale * tanh(Z @ dynamic_alpha_fn)
+        b = static_beta  + beta_scale  * tanh(Z @ dynamic_beta_fn)
 
-    split into ``pre`` (2,), ``post`` (2,) and ``res`` (2, 2). A
-    sublayer reads ``u = sum_i pre_i H_i`` and its output ``y`` is
-    written back as ``H'_i = sum_j res_ij H_j + post_i y``.
+    where ``A`` has shape ``(..., 2, 3)`` and ``b`` shape ``(..., 2)``.
+    Reading computes ``Y = A^T H`` of shape ``(..., 3, D)``: ``Y_0``
+    is the sublayer input and ``Y_1, Y_2`` are the residual streams.
+    Writing returns ``Y_{1:} + b_i * update`` per stream.
 
-    The static ``base`` starts at the identity residual connection:
-    ``pre = [0.5, 0.5]``, ``post = [1, 1]``, ``res = I``.
+    Initialization (the official code ships checkpoint weights only,
+    so this is our choice): ``static_alpha`` starts at the identity
+    residual connection with an averaged read, ``static_beta`` at
+    one, the dynamic projections small and the dynamic scales at
+    0.01, so training starts close to a plain residual block.
     """
 
     def __init__(self, embed_dim: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.embed_dim = embed_dim
-        self.eps = eps
-        coeff_dim = NUM_STREAMS + NUM_STREAMS + NUM_STREAMS * NUM_STREAMS
-        self.phi = Linear(NUM_STREAMS * embed_dim, coeff_dim, bias=True)
-        self.alpha = Parameter(np.full((coeff_dim,), 0.1))
-        base = _host_np.zeros(coeff_dim, dtype=_host_np.float32)
-        base[0:2] = 0.5          # pre: average the streams
-        base[2:4] = 1.0          # post: write to both streams
-        base[4] = 1.0            # res[0, 0]
-        base[7] = 1.0            # res[1, 1]
-        self.base = Parameter(base)
+        self.layer_norm = LayerNorm(embed_dim, eps=eps)
+        static_alpha = _host_np.zeros((NUM_STREAMS, 3), dtype=_host_np.float32)
+        static_alpha[:, 0] = 0.5   # read: average the streams
+        static_alpha[0, 1] = 1.0   # residual stream 0
+        static_alpha[1, 2] = 1.0   # residual stream 1
+        self.static_alpha = Parameter(static_alpha)
+        self.static_beta = Parameter(np.ones((NUM_STREAMS,)))
+        self.dynamic_alpha_fn = Parameter(
+            np.random.normal(0.0, 0.01, size=(embed_dim, 3)))
+        self.dynamic_beta_fn = Parameter(
+            np.random.normal(0.0, 0.01, size=(embed_dim,)))
+        self.dynamic_alpha_scale = Parameter(np.full((1,), 0.01))
+        self.dynamic_beta_scale = Parameter(np.full((1,), 0.01))
         # Forward caches.
         self._h = None
-        self._normed = None
-        self._inv_rms = None
-        self._tanh_z = None
-        self._pre = None
-        self._post = None
-        self._res = None
-        self._dcoeff = None
+        self._z = None
+        self._a = None
+        self._b = None
+        self._tanh_alpha = None
+        self._tanh_beta = None
+        self._y = None
+        self._d_residual = None
+        self._db = None
 
     def _coefficients(self, h):
-        # h: (..., 2, D) -> pre (..., 2), post (..., 2), res (..., 2, 2)
-        flat = h.reshape(h.shape[:-2] + (NUM_STREAMS * self.embed_dim,))
-        inv_rms = 1 / np.sqrt(np.mean(flat ** 2, axis=-1, keepdims=True) + self.eps)
-        normed = flat * inv_rms
-        z = self.phi(normed)
-        tanh_z = np.tanh(z)
-        coeff = self.alpha * tanh_z + self.base
+        # h: (..., 2, D) -> a (..., 2, 3), b (..., 2)
+        z = self.layer_norm(h)
+        tanh_alpha = np.tanh(z @ self.dynamic_alpha_fn)
+        tanh_beta = np.tanh(z @ self.dynamic_beta_fn)
+        a = self.static_alpha + self.dynamic_alpha_scale * tanh_alpha
+        b = self.static_beta + self.dynamic_beta_scale * tanh_beta
         self._h = h
-        self._normed = normed
-        self._inv_rms = inv_rms
-        self._tanh_z = tanh_z
-        self._pre = coeff[..., 0:2]
-        self._post = coeff[..., 2:4]
-        self._res = coeff[..., 4:8].reshape(coeff.shape[:-1] + (2, 2))
-        return self._pre, self._post, self._res
+        self._z = z
+        self._a = a
+        self._b = b
+        self._tanh_alpha = tanh_alpha
+        self._tanh_beta = tanh_beta
+        return a, b
 
     def forward_pre(self, h):
-        """Collapse streams to the sublayer input ``u``."""
-        pre, _, _ = self._coefficients(h)
-        return np.sum(pre[..., :, None] * h, axis=-2)
+        """Collapse streams to the sublayer input ``u = Y_0``."""
+        a, _ = self._coefficients(h)
+        y = np.matmul(a.swapaxes(-1, -2), h)  # (..., 3, D)
+        self._residual = y[..., 1:, :]
+        return y[..., 0, :]
 
     def forward_post(self, h, y):
         """Write sublayer output ``y`` back into the streams."""
-        # Coefficients were computed by forward_pre on the same h.
-        mixed = np.matmul(self._res, h)
-        return mixed + self._post[..., :, None] * y[..., None, :]
+        # Coefficients and residual were computed by forward_pre.
+        self._y = y
+        return self._residual + self._b[..., :, None] * y[..., None, :]
 
     def forward(self, h, y=None):
         # Module.__call__ entry point; the block uses pre/post directly.
@@ -718,93 +760,99 @@ class StreamMixer(Module):
         return self.forward_post(h, y)
 
     def backward_post(self, d_out):
-        """Gradient w.r.t. sublayer output; caches coefficient grads."""
+        """Gradient w.r.t. sublayer output; caches residual/beta grads."""
         # d_out: (..., 2, D). Returns dy: (..., D).
-        dy = np.sum(self._post[..., :, None] * d_out, axis=-2)
-        # Coefficient gradients accumulated here and in backward_pre.
-        dpost = np.sum(d_out * self._y[..., None, :], axis=-1)
-        dres = np.matmul(d_out, self._h.swapaxes(-1, -2))
-        self._dcoeff = np.concatenate(
-            [np.zeros(tuple(self._pre.shape)), dpost,
-             dres.reshape(dres.shape[:-2] + (4,))], axis=-1)
-        self._d_out = d_out
+        dy = np.sum(self._b[..., :, None] * d_out, axis=-2)
+        self._d_residual = d_out
+        self._db = np.sum(d_out * self._y[..., None, :], axis=-1)
         return dy
 
     def backward_pre(self, du):
         """Gradient w.r.t. streams, given d loss / d sublayer input."""
-        dpre = np.sum(du[..., None, :] * self._h, axis=-1)
-        # Add the pre part to the coefficient gradient from backward_post.
-        zeros = np.zeros(tuple(self._dcoeff.shape))
-        # Build a one-hot style addition without in-place indexing:
-        # dcoeff[..., 0:2] += dpre via a padded concatenation.
-        pad = np.zeros(tuple(dpre.shape[:-1]) + (6,))
-        self._dcoeff = self._dcoeff + np.concatenate([dpre, pad], axis=-1)
-        del zeros
-        dcoeff = self._dcoeff
+        # Y = A^T H with Y_0 = u and Y_1: = residual.
+        d_y = np.concatenate([du[..., None, :], self._d_residual], axis=-2)
+        # dA_ij = sum_D dY_j H_i ; dH_i = sum_j A_ij dY_j.
+        d_a = np.matmul(self._h, d_y.swapaxes(-1, -2))
+        dh = np.matmul(self._a, d_y)
+        db = self._db
 
-        # c = alpha * tanh(z) + base, z = phi(normed)
-        dalpha = np.sum(dcoeff * self._tanh_z,
-                        axis=tuple(range(dcoeff.ndim - 1)))
-        dbase = np.sum(dcoeff, axis=tuple(range(dcoeff.ndim - 1)))
-        dz = self.alpha * (1 - self._tanh_z ** 2) * dcoeff
-        dnormed, phi_dw, phi_db = self.phi.backward(dz)
-        # RMSNorm without affine weight.
-        dn = dnormed
-        dflat = self._inv_rms * (
-            dn - self._normed * np.mean(dn * self._normed, axis=-1, keepdims=True))
-        dh = dflat.reshape(tuple(self._h.shape))
-        # Direct paths: u = sum_i pre_i H_i and H' = res H + post y.
-        dh = dh + self._pre[..., :, None] * du[..., None, :]
-        dh = dh + np.matmul(self._res.swapaxes(-1, -2), self._d_out)
-        dw = {'phi.weight': phi_dw, 'alpha': dalpha, 'base': dbase}
-        db = {'phi.bias': phi_db}
-        return dh, dw, db
+        reduce_axes = tuple(range(d_a.ndim - 2))
+        d_static_alpha = np.sum(d_a, axis=reduce_axes)
+        d_static_beta = np.sum(db, axis=tuple(range(db.ndim - 1)))
+        d_alpha_scale = np.sum(
+            d_a * self._tanh_alpha, axis=tuple(range(d_a.ndim)))
+        d_beta_scale = np.sum(
+            db * self._tanh_beta, axis=tuple(range(db.ndim)))
+        d_pre_alpha = (self.dynamic_alpha_scale
+                       * (1 - self._tanh_alpha ** 2) * d_a)
+        d_pre_beta = (self.dynamic_beta_scale
+                      * (1 - self._tanh_beta ** 2) * db)
+        z_flat = self._z.reshape(-1, self.embed_dim)
+        d_dynamic_alpha_fn = (
+            z_flat.swapaxes(-1, -2)
+            @ d_pre_alpha.reshape(-1, 3))
+        d_dynamic_beta_fn = np.sum(
+            self._z * d_pre_beta[..., None],
+            axis=tuple(range(self._z.ndim - 1)))
+        dz = (d_pre_alpha @ self.dynamic_alpha_fn.swapaxes(-1, -2)
+              + d_pre_beta[..., None] * self.dynamic_beta_fn)
+        dh_ln, ln_dw, ln_db = self.layer_norm.backward(dz)
+        dh = dh + dh_ln
+        dw = {
+            'layer_norm.weight': ln_dw,
+            'static_alpha': d_static_alpha,
+            'static_beta': d_static_beta,
+            'dynamic_alpha_fn': d_dynamic_alpha_fn,
+            'dynamic_beta_fn': d_dynamic_beta_fn,
+            'dynamic_alpha_scale': np.reshape(d_alpha_scale, (1,)),
+            'dynamic_beta_scale': np.reshape(d_beta_scale, (1,)),
+        }
+        db_dict = {'layer_norm.bias': ln_db}
+        return dh, dw, db_dict
 
     def extra_repr(self) -> str:
         return 'embed_dim={}, streams={}'.format(self.embed_dim, NUM_STREAMS)
 
 
 class FeedbackGate(Module):
-    """Gated RMS-rescaled cross-token feedback.
+    """Gated RMS-rescaled cross-token feedback (official form).
 
         g_t = sigmoid(G RMSNorm(e_t))
         a_t = s(e_t) RMSNorm((U h_{t-1}) * g_t)
 
-    ``s(e_t)`` is the RMS of ``e_t`` treated as a constant (detached),
-    so the feedback vector has the same RMS scale as the embedding.
-    ``prev_h`` must already be shifted right by one position and
-    zeroed at sequence/document boundaries; ``mask`` (..., 1) can
-    additionally zero the feedback at document starts.
+    Both RMSNorms are weightless with eps=1e-5 and ``s(e_t)`` is the
+    RMS of ``e_t`` including its gradient (not detached), matching
+    the official implementation. ``prev_h`` must already be shifted
+    right by one position; ``mask`` (..., 1) zeroes the feedback at
+    document boundaries.
     """
 
-    def __init__(self, embed_dim: int, eps: float = 1e-6) -> None:
+    def __init__(self, embed_dim: int, eps: float = 1e-5) -> None:
         super().__init__()
         self.embed_dim = embed_dim
         self.eps = eps
-        self.gate_norm = RMSNorm(embed_dim, eps=eps)
         self.gate_proj = Linear(embed_dim, embed_dim, bias=False)
         self.feedback_proj = Linear(embed_dim, embed_dim, bias=False)
-        self.feedback_norm = RMSNorm(embed_dim, eps=eps)
         self._e = None
-        self._prev_h = None
         self._gate = None
         self._projected = None
+        self._normed = None
         self._scale = None
         self._mask = None
 
     def forward(self, e, prev_h, mask=None):
         # e, prev_h: (bsz, seq, D); mask: (bsz, seq, 1) or None.
         self._e = e
-        self._prev_h = prev_h
         self._mask = mask
-        gate = _sigmoid(self.gate_proj(self.gate_norm(e)))
+        gate = _sigmoid(self.gate_proj(_rms_norm_weightless(e, self.eps)))
         self._gate = gate
         projected = self.feedback_proj(prev_h)
         self._projected = projected
-        # Detached RMS scale of the current embedding.
+        normed = _rms_norm_weightless(projected * gate, self.eps)
+        self._normed = normed
         scale = np.sqrt(np.mean(e ** 2, axis=-1, keepdims=True) + self.eps)
         self._scale = scale
-        a = scale * self.feedback_norm(projected * gate)
+        a = scale * normed
         if mask is not None:
             a = a * mask
         return a
@@ -814,9 +862,17 @@ class FeedbackGate(Module):
         dw, db = {}, {}
         if self._mask is not None:
             da = da * self._mask
+        # a = s(e) * normed, s = sqrt(mean(e^2) + eps).
+        d_scale = np.sum(da * self._normed, axis=-1, keepdims=True)
+        de = d_scale * self._e / (self.embed_dim * self._scale)
         d_normed = da * self._scale
-        d_gated, norm_dw, _ = self.feedback_norm.backward(d_normed)
-        dw['feedback_norm.weight'] = norm_dw
+        gated = self._projected * self._gate
+        inv_rms = 1 / np.sqrt(
+            np.mean(gated ** 2, axis=-1, keepdims=True) + self.eps)
+        d_gated = inv_rms * (
+            d_normed
+            - self._normed * np.mean(d_normed * self._normed,
+                                     axis=-1, keepdims=True))
         d_projected = d_gated * self._gate
         d_gate = d_gated * self._projected
         dprev_h, proj_dw, _ = self.feedback_proj.backward(d_projected)
@@ -824,21 +880,116 @@ class FeedbackGate(Module):
         d_gate_pre = d_gate * self._gate * (1 - self._gate)
         d_gate_normed, gate_dw, _ = self.gate_proj.backward(d_gate_pre)
         dw['gate_proj.weight'] = gate_dw
-        de, gate_norm_dw, _ = self.gate_norm.backward(d_gate_normed)
-        dw['gate_norm.weight'] = gate_norm_dw
+        inv_rms_e = 1 / np.sqrt(
+            np.mean(self._e ** 2, axis=-1, keepdims=True) + self.eps)
+        e_hat = self._e * inv_rms_e
+        de = de + inv_rms_e * (
+            d_gate_normed
+            - e_hat * np.mean(d_gate_normed * e_hat, axis=-1, keepdims=True))
         return de, dprev_h, dw, db
 
     def extra_repr(self) -> str:
         return 'embed_dim={}'.format(self.embed_dim)
 
 
-class RecurBlock(Module):
-    """Sandwich block over two streams with Dynamic HC mixing.
+class Injection(Module):
+    """Parcae/Mamba-style coupled decay and input injection.
 
-    Each sublayer (attention, then MLP) reads a Dynamic-HC mixture of
-    the streams and writes back through the same mixer; a sandwich
-    RMSNorm renormalizes each stream after every sublayer, keeping
-    the recurrent state scale bounded across depth iterations.
+        dt = softplus(dt_bias)
+        x <- x * exp(-dt * exp(A_log)) + dt * (p @ B^T)
+
+    ``x`` and ``p`` are two-stream states ``(..., 2, D)``; ``dt`` and
+    ``A_log`` are per-channel ``(D,)`` shared across streams, as in
+    the official adapter. ``B`` is stored in the official ``(out,
+    in)`` layout. Initialization is our choice (official weights
+    come from a checkpoint): ``dt`` starts at 0.1 and ``A_log`` at
+    zero, so the initial decay is ``exp(-0.1) ~= 0.90``.
+    """
+
+    def __init__(self, embed_dim: int) -> None:
+        super().__init__()
+        self.embed_dim = embed_dim
+        # softplus^-1(0.1) = log(exp(0.1) - 1).
+        self.dt_bias = Parameter(
+            np.full((embed_dim,), math.log(math.exp(0.1) - 1)))
+        self.A_log = Parameter(np.zeros((embed_dim,)))
+        self.B = Parameter(np.random.normal(
+            0.0, math.sqrt(2 / (5 * embed_dim)), size=(embed_dim, embed_dim)))
+        self._x = None
+        self._p = None
+        self._q = None
+        self._dt = None
+        self._decay = None
+
+    def forward(self, x, p):
+        dt = _softplus(self.dt_bias)
+        decay = np.exp(-dt * np.exp(self.A_log))
+        q = p @ self.B.swapaxes(-1, -2)
+        self._x = x
+        self._p = p
+        self._q = q
+        self._dt = dt
+        self._decay = decay
+        return decay * x + dt * q
+
+    def backward(self, dy):
+        """Returns (dx, dp, dw, db)."""
+        dt, decay = self._dt, self._decay
+        exp_a = np.exp(self.A_log)
+        reduce_axes = tuple(range(dy.ndim - 1))
+        d_decay = np.sum(dy * self._x, axis=reduce_axes)
+        d_dt = (np.sum(dy * self._q, axis=reduce_axes)
+                - d_decay * decay * exp_a)
+        d_a_log = -d_decay * decay * dt * exp_a
+        d_dt_bias = d_dt * _sigmoid(self.dt_bias)
+        d_q = dt * dy
+        p_flat = self._p.reshape(-1, self.embed_dim)
+        d_q_flat = d_q.reshape(-1, self.embed_dim)
+        d_b = d_q_flat.swapaxes(-1, -2) @ p_flat
+        dp = d_q @ self.B
+        dx = decay * dy
+        dw = {'dt_bias': d_dt_bias, 'A_log': d_a_log, 'B': d_b}
+        return dx, dp, dw, {}
+
+    def extra_repr(self) -> str:
+        return 'embed_dim={}'.format(self.embed_dim)
+
+
+class ReluSquaredMLP(Module):
+    """Official Recurloop MLP: ``proj(relu(fc(x))^2 * 0.5)``, no biases."""
+
+    def __init__(self, embed_dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.hidden_dim = hidden_dim
+        self.fc = Linear(embed_dim, hidden_dim, bias=False)
+        self.proj = Linear(hidden_dim, embed_dim, bias=False)
+        self._mid = None
+
+    def forward(self, x):
+        mid = self.fc(x)
+        self._mid = mid
+        return self.proj(np.maximum(mid, 0) ** 2 * 0.5)
+
+    def backward(self, dy):
+        d_hidden, proj_dw, _ = self.proj.backward(dy)
+        # d/dmid [relu(mid)^2 * 0.5] = relu(mid).
+        d_mid = d_hidden * np.maximum(self._mid, 0)
+        dx, fc_dw, _ = self.fc.backward(d_mid)
+        return dx, {'fc.weight': fc_dw, 'proj.weight': proj_dw}, {}
+
+    def extra_repr(self) -> str:
+        return 'embed_dim={}, hidden_dim={}'.format(
+            self.embed_dim, self.hidden_dim)
+
+
+class RecurBlock(Module):
+    """Official Recurloop block: pre-norm with Dynamic HC routing.
+
+    Each sublayer reads a router mixture of the two streams, applies
+    a pre-norm attention or MLP, and writes back through the same
+    router. Attention has no biases, uses interleaved RoPE and a
+    weightless QK RMSNorm, plus XSA (our addition, default on).
     """
 
     def __init__(self,
@@ -847,19 +998,21 @@ class RecurBlock(Module):
                  hidden_dim: Optional[int] = None,
                  max_seq_len: Optional[int] = None,
                  rope_base: float = 50000.0,
-                 exclusive: bool = True
+                 exclusive: bool = True,
+                 norm_eps: float = 1e-5
         ) -> None:
         super().__init__()
         self.embed_dim = embed_dim
         self.num_heads = num_heads
-        self.norm1 = RMSNorm(embed_dim)
+        if hidden_dim is None:
+            hidden_dim = 4 * embed_dim
+        self.norm1 = RMSNorm(embed_dim, eps=norm_eps)
         self.attn = CausalSelfAttention(
             embed_dim, num_heads, max_seq_len=max_seq_len,
-            rope_base=rope_base, exclusive=exclusive)
-        self.norm2 = RMSNorm(embed_dim)
-        self.norm3 = RMSNorm(embed_dim)
-        self.mlp = SwiGLU(embed_dim, hidden_dim=hidden_dim)
-        self.norm4 = RMSNorm(embed_dim)
+            rope_base=rope_base, exclusive=exclusive,
+            qk_bias=False, qk_norm=True, rope_interleaved=True)
+        self.norm2 = RMSNorm(embed_dim, eps=norm_eps)
+        self.mlp = ReluSquaredMLP(embed_dim, hidden_dim)
         self.mixer_attn = StreamMixer(embed_dim)
         self.mixer_mlp = StreamMixer(embed_dim)
 
@@ -867,31 +1020,25 @@ class RecurBlock(Module):
         # h: (bsz, seq, 2, D)
         u = self.mixer_attn.forward_pre(h)
         y = self.attn(self.norm1(u), start_pos=start_pos)
-        self.mixer_attn._y = y
-        h = self.norm2(self.mixer_attn.forward_post(h, y))
+        h = self.mixer_attn.forward_post(h, y)
         u = self.mixer_mlp.forward_pre(h)
-        y = self.mlp(self.norm3(u))
-        self.mixer_mlp._y = y
-        h = self.norm4(self.mixer_mlp.forward_post(h, y))
+        y = self.mlp(self.norm2(u))
+        h = self.mixer_mlp.forward_post(h, y)
         return h
 
     def backward(self, dh):
         dw, db = {}, {}
         # MLP sublayer, reversed.
-        d_mixed, norm4_dw, _ = self.norm4.backward(dh)
-        dw['norm4.weight'] = norm4_dw
-        dy = self.mixer_mlp.backward_post(d_mixed)
+        dy = self.mixer_mlp.backward_post(dh)
         d_normed, mlp_dw, _ = self.mlp.backward(dy)
         _add_grads(dw, 'mlp', mlp_dw)
-        du, norm3_dw, _ = self.norm3.backward(d_normed)
-        dw['norm3.weight'] = norm3_dw
+        du, norm2_dw, _ = self.norm2.backward(d_normed)
+        dw['norm2.weight'] = norm2_dw
         dh, mixer_dw, mixer_db = self.mixer_mlp.backward_pre(du)
         _add_grads(dw, 'mixer_mlp', mixer_dw)
         _add_grads(db, 'mixer_mlp', mixer_db)
         # Attention sublayer, reversed.
-        d_mixed, norm2_dw, _ = self.norm2.backward(dh)
-        dw['norm2.weight'] = norm2_dw
-        dy = self.mixer_attn.backward_post(d_mixed)
+        dy = self.mixer_attn.backward_post(dh)
         d_normed, attn_dw, attn_db = self.attn.backward(dy)
         _add_grads(dw, 'attn', attn_dw)
         _add_grads(db, 'attn', attn_db)
@@ -929,24 +1076,56 @@ def _restore_caches(snapshot):
         object.__setattr__(module, name, value)
 
 
+def _truncated_normal_host(rng, shape, std):
+    """Truncated normal samples on the host (rejection sampling)."""
+    values = rng.standard_normal(shape) * std
+    mask = np.abs(values) > 3 * std
+    while np.any(mask):
+        values[mask] = rng.standard_normal(int(np.sum(mask))) * std
+        mask = np.abs(values) > 3 * std
+    return values.astype(_host_np.float32)
+
+
 class Recurloop(Module):
     """Recurloop language model (Feng et al., 2026) with XSA.
 
+    The structure follows the paper and the authors' released
+    inference code (reimplemented from the formulas, not copied):
+    gated RMS-rescaled feedback into an asymmetric second stream,
+    Dynamic HC routers around every sublayer, a random core initial
+    state replicated to both streams with the prelude output
+    entering only through the coupled decay/injection adapter, and
+    a ``C`` readout through a two-stream coda summed before one
+    final norm. XSA in attention is our addition.
+
     Defaults are the ~0.1B configuration chosen for Kaggle training:
-    embed_dim 1024, heads 16, hidden 2816, shape (2, 2, 2), core
-    iterations T=4, feedback strength 0.3. The exact parameter count
-    is reported by :meth:`num_parameters`.
+    embed_dim 1024, heads 8 (head_dim 128), hidden 4096, shape
+    (2, 2, 2), core iterations T=8, feedback strength 0.3, vocab
+    16384. The exact parameter count is reported by
+    :meth:`num_parameters`.
 
     Forward runs ``num_passes`` passes over the sequence. Pass 1 has
     zero feedback; pass k > 1 feeds the shifted final hidden states
-    of pass k - 1 back into the input streams. The returned logits
-    are from the last pass; training losses apply from pass 2 onward
-    (see ``torch_impl``), and :meth:`backward` accepts either one
-    gradient array (last pass) or a list with one entry per pass
-    (``None`` for pass 1).
+    of pass k - 1 back into the input streams. Feedback is zero at
+    position 0, where the current token is ``begin_token_id``, and
+    where the previous token is ``end_token_id`` (document
+    boundaries). The returned logits are from the last pass;
+    training losses apply from pass 2 onward (see ``torch_impl``),
+    and :meth:`backward` accepts either one gradient array (last
+    pass) or a list with one entry per pass (``None`` for pass 1).
+
+    The core initial state of each pass is sampled as
+    ``trunc_normal(std=sqrt(2/(5d)))``. By default the seed follows
+    the official protocol ``42 + 100003*update + 101*rank +
+    1009*pass_index`` so training steps see fresh states while
+    evaluation (``update=0``) is deterministic. Explicit
+    ``initial_states`` (one array per pass, or a single array
+    reused) override sampling, which is how the hcrot/PyTorch
+    equivalence test pins the two implementations together.
 
     Generation is full-recompute: each new token reruns all passes
-    over the whole prefix, so the cross-token state is always the
+    over the whole prefix with the initial states extended by one
+    sampled column per step, so the cross-token state is always the
     exact training-time quantity. There is no KV cache; per-pass
     caches would be needed for incremental decoding.
     """
@@ -954,17 +1133,20 @@ class Recurloop(Module):
     def __init__(self,
                  vocab_size: int = 16384,
                  embed_dim: int = 1024,
-                 num_heads: int = 16,
+                 num_heads: int = 8,
                  prelude_layers: int = 2,
                  core_layers: int = 2,
                  coda_layers: int = 2,
-                 hidden_dim: Optional[int] = 2816,
+                 hidden_dim: Optional[int] = 4096,
                  max_seq_len: Optional[int] = None,
                  rope_base: float = 50000.0,
-                 core_iterations: int = 4,
+                 core_iterations: int = 8,
                  backprop_iterations: int = 4,
                  feedback_strength: float = 0.3,
-                 exclusive: bool = True
+                 exclusive: bool = True,
+                 norm_eps: float = 1e-5,
+                 begin_token_id: int = 0,
+                 end_token_id: int = 4
         ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
@@ -973,38 +1155,34 @@ class Recurloop(Module):
         self.prelude_layers = prelude_layers
         self.core_layers = core_layers
         self.coda_layers = coda_layers
-        self.hidden_dim = hidden_dim
+        self.hidden_dim = hidden_dim if hidden_dim is not None else 4 * embed_dim
         self.core_iterations = core_iterations
         self.backprop_iterations = backprop_iterations
         self.feedback_strength = feedback_strength
         self.exclusive = exclusive
-        self.embedding_scale = math.sqrt(embed_dim)
+        self.norm_eps = norm_eps
+        self.begin_token_id = begin_token_id
+        self.end_token_id = end_token_id
+        # Official embedding scale is 1.0 (no sqrt(d) factor).
+        self.embedding_scale = 1.0
 
         def make_recur_blocks(count):
             return ModuleList([
-                RecurBlock(embed_dim, num_heads, hidden_dim=hidden_dim,
+                RecurBlock(embed_dim, num_heads, hidden_dim=self.hidden_dim,
                            max_seq_len=max_seq_len, rope_base=rope_base,
-                           exclusive=exclusive)
+                           exclusive=exclusive, norm_eps=norm_eps)
                 for _ in range(count)
             ])
 
         self.token_embedding = Embedding(vocab_size, embed_dim)
-        self.feedback = FeedbackGate(embed_dim)
+        self.feedback = FeedbackGate(embed_dim, eps=norm_eps)
         self.prelude = make_recur_blocks(prelude_layers)
+        self.ln_prelude = RMSNorm(embed_dim, eps=norm_eps)
         self.core = make_recur_blocks(core_layers)
-        self.injection = Linear(embed_dim, embed_dim, bias=False)
-        # Parcae channel-wise decay per stream: D = exp(-softplus(raw)).
-        # raw = -2.2 gives softplus ~= 0.105 and D ~= 0.90 at init.
-        self.decay_raw = Parameter(
-            np.full((NUM_STREAMS, embed_dim), -2.2))
-        self.readout_mix = Parameter(np.zeros((NUM_STREAMS,)))
-        self.coda = ModuleList([
-            SandwichBlock(embed_dim, num_heads, hidden_dim=hidden_dim,
-                          max_seq_len=max_seq_len, rope_base=rope_base,
-                          exclusive=exclusive)
-            for _ in range(coda_layers)
-        ])
-        self.ln_f = RMSNorm(embed_dim)
+        self.injection = Injection(embed_dim)
+        self.readout = Linear(embed_dim, embed_dim, bias=False)
+        self.coda = make_recur_blocks(coda_layers)
+        self.ln_f = RMSNorm(embed_dim, eps=norm_eps)
 
         self._reset_parameters()
         self._passes: List[dict] = []
@@ -1027,6 +1205,9 @@ class Recurloop(Module):
             'backprop_iterations': self.backprop_iterations,
             'feedback_strength': self.feedback_strength,
             'exclusive': self.exclusive,
+            'norm_eps': self.norm_eps,
+            'begin_token_id': self.begin_token_id,
+            'end_token_id': self.end_token_id,
         }
 
     def num_parameters(self) -> int:
@@ -1053,21 +1234,20 @@ class Recurloop(Module):
 
         def reset_block(block):
             for name, param in list(block.named_parameters()):
-                if name.endswith('out_proj.weight') or name.endswith('down_proj.weight'):
+                if name.endswith('out_proj.weight') or name.endswith('mlp.proj.weight'):
                     value = self._truncated_normal(tuple(param.shape), out_std)
-                elif name.endswith('.bias') and 'mixer' not in name:
-                    value = np.zeros(tuple(param.shape))
-                elif 'norm' in name:
-                    value = np.ones(tuple(param.shape))
                 elif 'mixer' in name:
-                    # Keep the Dynamic HC identity start: small phi,
-                    # alpha/base untouched.
-                    if name.endswith('phi.weight'):
+                    # Keep the router identity start; only the small
+                    # dynamic projections are resampled.
+                    if name.endswith('dynamic_alpha_fn') or \
+                            name.endswith('dynamic_beta_fn'):
                         value = self._truncated_normal(tuple(param.shape), 0.01)
-                    elif name.endswith('phi.bias'):
-                        value = np.zeros(tuple(param.shape))
                     else:
                         continue
+                elif 'norm' in name and name.endswith('.weight'):
+                    value = np.ones(tuple(param.shape))
+                elif name.endswith('.bias'):
+                    value = np.zeros(tuple(param.shape))
                 else:
                     value = self._truncated_normal(tuple(param.shape), std)
                 module_name, param_name = name.rsplit('.', 1)
@@ -1077,46 +1257,76 @@ class Recurloop(Module):
         self.token_embedding.weight = Parameter(
             self._truncated_normal(tuple(self.token_embedding.weight.shape), std))
         for name, param in list(self.feedback.named_parameters()):
-            if 'norm' in name:
-                value = np.ones(tuple(param.shape))
-            else:
-                value = self._truncated_normal(tuple(param.shape), std)
+            value = self._truncated_normal(tuple(param.shape), std)
             module_name, param_name = name.rsplit('.', 1)
             self.feedback.get_submodule(module_name).__setattr__(
                 param_name, Parameter(value))
-        self.injection.weight = Parameter(
-            self._truncated_normal(tuple(self.injection.weight.shape), std))
+        self.injection.B = Parameter(
+            self._truncated_normal(tuple(self.injection.B.shape), std))
+        self.readout.weight = Parameter(
+            self._truncated_normal(tuple(self.readout.weight.shape), std))
         for blocks in (self.prelude, self.core, self.coda):
             for block in blocks:
                 reset_block(block)
+        self.ln_prelude.weight = Parameter(
+            np.ones(tuple(self.ln_prelude.weight.shape)))
         self.ln_f.weight = Parameter(np.ones(tuple(self.ln_f.weight.shape)))
+
+    # ------------------------------------------------------------------
+    # Initial state
+    # ------------------------------------------------------------------
+
+    def sample_initial_state(self, shape, rng=None):
+        """One pass of core initial state, shape (bsz, seq, D)."""
+        std = math.sqrt(2 / (5 * self.embed_dim))
+        rng = rng if rng is not None else _host_np.random.default_rng()
+        return _truncated_normal_host(rng, shape, std)
+
+    def _initial_state_for_pass(self, shape, pass_index, update, rank,
+                                initial_states):
+        if initial_states is not None:
+            if isinstance(initial_states, (list, tuple)):
+                return initial_states[pass_index]
+            return initial_states
+        # Official seeding protocol: fresh state per update/pass/rank,
+        # deterministic for a fixed update (evaluation).
+        seed = 42 + 100003 * int(update) + 101 * int(rank) + 1009 * pass_index
+        rng = _host_np.random.default_rng(seed)
+        return self.sample_initial_state(shape, rng=rng)
+
+    def _boundary_mask(self, tokens):
+        """Feedback multiplier (bsz, seq, 1): 0 at document boundaries."""
+        tokens_host = _host_np.asarray(tokens)
+        mask = _host_np.ones(tokens_host.shape + (1,), dtype=_host_np.float32)
+        mask[:, 0] = 0.0
+        if tokens_host.shape[1] > 1:
+            # Previous token ended a document, or this token starts one.
+            boundary = (tokens_host[:, :-1] == self.end_token_id) | \
+                (tokens_host[:, 1:] == self.begin_token_id)
+            mask[:, 1:, 0] = _host_np.where(boundary, 0.0, 1.0)
+        return mask
 
     # ------------------------------------------------------------------
     # Forward
     # ------------------------------------------------------------------
 
-    def _decay(self):
-        return np.exp(-_softplus(self.decay_raw))
-
-    def _readout_weights(self):
-        shifted = self.readout_mix - np.max(self.readout_mix)
-        exp = np.exp(shifted)
-        return exp / np.sum(exp)
-
-    def _run_pass(self, tokens, prev_h, feedback_mask, start_pos):
+    def _run_pass(self, tokens, prev_h, feedback_mask, start_pos,
+                  initial_state):
         """One pass; returns (logits, final_hidden, cache dict)."""
         cache = {}
         e = self.token_embedding(tokens) * self.embedding_scale
         cache['embedding_snapshot'] = _snapshot_caches([self.token_embedding])
         cache['e'] = e
         if prev_h is None:
-            prev_h = np.zeros(tuple(e.shape))
-        # Shift right by one position; position 0 gets zero feedback.
-        shifted = np.concatenate(
-            [np.zeros(tuple(e.shape[:1]) + (1, self.embed_dim)),
-             prev_h[:, :-1]], axis=1)
-        a = self.feedback(e, shifted, mask=feedback_mask)
-        cache['feedback_snapshot'] = _snapshot_caches([self.feedback])
+            # Pass 1 skips feedback entirely (second stream = e).
+            a = np.zeros(tuple(e.shape))
+            cache['feedback_snapshot'] = None
+        else:
+            shifted = np.concatenate(
+                [np.zeros(tuple(e.shape[:1]) + (1, self.embed_dim)),
+                 prev_h[:, :-1]], axis=1)
+            a = self.feedback(e, shifted, mask=feedback_mask)
+            cache['feedback_snapshot'] = _snapshot_caches([self.feedback])
         streams = np.stack([e, e + self.feedback_strength * a], axis=2)
         cache['streams_in'] = streams
 
@@ -1125,20 +1335,20 @@ class Recurloop(Module):
         for block in self.prelude:
             x = block(x, start_pos=start_pos)
             cache['prelude_snapshots'].append(_snapshot_caches([block]))
-        cache['x'] = x
+        p = self.ln_prelude(x)
+        cache['ln_prelude_snapshot'] = _snapshot_caches([self.ln_prelude])
+        cache['p'] = p
 
-        # Core loop: H <- Core(D * H + J(X)), starting from H = X.
-        decay = self._decay()
-        cache['decay'] = decay
-        injected = self.injection(x)
-        cache['injection_snapshot'] = _snapshot_caches([self.injection])
-        cache['injected'] = injected
-        h = x
-        cache['core_inputs'] = []
+        # Core loop from the random initial state, replicated to both
+        # streams; prelude information enters only via injection.
+        init = np.asarray(initial_state)
+        h = np.stack([init, init], axis=2)
         cache['core_snapshots'] = []
+        cache['injection_snapshots'] = []
         for _ in range(self.core_iterations):
-            cache['core_inputs'].append(h)
-            h = decay * h + injected
+            h = self.injection(h, p)
+            cache['injection_snapshots'].append(
+                _snapshot_caches([self.injection]))
             snapshots = []
             for block in self.core:
                 h = block(h, start_pos=start_pos)
@@ -1146,18 +1356,15 @@ class Recurloop(Module):
             cache['core_snapshots'].append(snapshots)
         cache['h_core'] = h
 
-        weights = self._readout_weights()
-        cache['readout_weights'] = weights
-        combined = np.sum(weights[None, None, :, None] * h, axis=2)
-        cache['combined'] = combined
-        y = self.ln_f(combined)
-        cache['ln_f_first_snapshot'] = _snapshot_caches([self.ln_f])
+        y = self.readout(h)
+        cache['readout_snapshot'] = _snapshot_caches([self.readout])
         cache['coda_snapshots'] = []
         for block in self.coda:
             y = block(y, start_pos=start_pos)
             cache['coda_snapshots'].append(_snapshot_caches([block]))
-        final_hidden = self.ln_f(y)
-        cache['ln_f_second_snapshot'] = _snapshot_caches([self.ln_f])
+        summed = np.sum(y, axis=2)
+        final_hidden = self.ln_f(summed)
+        cache['ln_f_snapshot'] = _snapshot_caches([self.ln_f])
         cache['final_hidden'] = final_hidden
         logits = final_hidden @ self.token_embedding.weight.swapaxes(-1, -2)
         return logits, final_hidden, cache
@@ -1167,22 +1374,33 @@ class Recurloop(Module):
                 num_passes: int = 2,
                 feedback_mask=None,
                 start_pos: int = 0,
-                return_all_passes: bool = False):
+                return_all_passes: bool = False,
+                update: int = 0,
+                rank: int = 0,
+                initial_states=None):
         """Logits from the last pass (or a list with return_all_passes).
 
         ``feedback_mask`` has shape (bsz, seq, 1) with 0 at document
-        starts; position 0 always has zero feedback.
+        starts; when omitted it is derived from ``begin_token_id`` /
+        ``end_token_id`` in ``tokens``. ``update``/``rank`` seed the
+        per-pass core initial states; ``initial_states`` overrides
+        them explicitly.
         """
         if num_passes < 1:
             raise ValueError('num_passes must be at least 1')
         self._num_passes = num_passes
         self._passes = []
+        if feedback_mask is None:
+            feedback_mask = self._boundary_mask(tokens)
+        shape = tuple(_host_np.asarray(tokens).shape) + (self.embed_dim,)
         prev_h = None
         all_logits = []
         logits = None
-        for _ in range(num_passes):
+        for pass_index in range(num_passes):
+            initial_state = self._initial_state_for_pass(
+                shape, pass_index, update, rank, initial_states)
             logits, prev_h, cache = self._run_pass(
-                tokens, prev_h, feedback_mask, start_pos)
+                tokens, prev_h, feedback_mask, start_pos, initial_state)
             self._passes.append(cache)
             all_logits.append(logits)
         if return_all_passes:
@@ -1226,31 +1444,24 @@ class Recurloop(Module):
             if d_final_feedback is not None:
                 d_final = d_final + d_final_feedback
 
-            _restore_caches(cache['ln_f_second_snapshot'])
-            d_y, ln_f_dw, _ = self.ln_f.backward(d_final)
+            _restore_caches(cache['ln_f_snapshot'])
+            d_summed, ln_f_dw, _ = self.ln_f.backward(d_final)
             _add_grads(dw, 'ln_f', {'weight': ln_f_dw})
+            # Stream sum: both streams receive the same gradient.
+            d_y = np.stack([d_summed, d_summed], axis=2)
             for i in reversed(range(self.coda_layers)):
                 _restore_caches(cache['coda_snapshots'][i])
                 d_y, block_dw, block_db = self.coda[i].backward(d_y)
                 _add_grads(dw, f'coda.{i}', block_dw)
                 _add_grads(db, f'coda.{i}', block_db)
-            _restore_caches(cache['ln_f_first_snapshot'])
-            d_combined, ln_f_dw, _ = self.ln_f.backward(d_y)
-            _add_grads(dw, 'ln_f', {'weight': ln_f_dw})
-
-            # Readout mixing: combined = sum_i w_i H_i, w = softmax(mix).
-            weights = cache['readout_weights']
-            h_core = cache['h_core']
-            d_h = weights[None, None, :, None] * d_combined[:, :, None, :]
-            d_weights = np.sum(
-                d_combined[:, :, None, :] * h_core, axis=(0, 1, 3))
-            d_readout_mix = weights * (d_weights - np.sum(weights * d_weights))
-            _add_grads(dw, '', {'readout_mix': d_readout_mix})
+            _restore_caches(cache['readout_snapshot'])
+            d_h, readout_dw, _ = self.readout.backward(d_y)
+            _add_grads(dw, 'readout', {'weight': readout_dw})
 
             # Core iterations, truncated to the last backprop_iterations.
-            decay = cache['decay']
-            d_injected = np.zeros(tuple(cache['injected'].shape))
-            d_decay = np.zeros(tuple(decay.shape))
+            # The injection path of kept iterations still reaches the
+            # prelude through p; the boundary state gradient is dropped.
+            d_p = np.zeros(tuple(cache['p'].shape))
             first_kept = max(0, self.core_iterations - self.backprop_iterations)
             for iteration in reversed(range(first_kept, self.core_iterations)):
                 for i in reversed(range(self.core_layers)):
@@ -1258,24 +1469,14 @@ class Recurloop(Module):
                     d_h, block_dw, block_db = self.core[i].backward(d_h)
                     _add_grads(dw, f'core.{i}', block_dw)
                     _add_grads(db, f'core.{i}', block_db)
-                # h_in = decay * H_prev + injected
-                h_prev = cache['core_inputs'][iteration]
-                d_decay = d_decay + np.sum(
-                    d_h * h_prev, axis=tuple(range(d_h.ndim - 2)))
-                d_injected = d_injected + d_h
-                d_h = decay * d_h
-            # D = exp(-softplus(raw)); dD/draw = -D * sigmoid(raw).
-            d_decay_raw = -decay * _sigmoid(self.decay_raw) * d_decay
-            _add_grads(dw, '', {'decay_raw': d_decay_raw})
+                _restore_caches(cache['injection_snapshots'][iteration])
+                d_h, d_p_iter, injection_dw, _ = self.injection.backward(d_h)
+                _add_grads(dw, 'injection', injection_dw)
+                d_p = d_p + d_p_iter
 
-            _restore_caches(cache['injection_snapshot'])
-            d_x_injected, injection_dw, _ = self.injection.backward(d_injected)
-            _add_grads(dw, 'injection', {'weight': injection_dw})
-            d_x = d_x_injected
-            if first_kept == 0:
-                # H started at X, so the boundary gradient reaches X.
-                d_x = d_x + d_h
-
+            _restore_caches(cache['ln_prelude_snapshot'])
+            d_x, ln_prelude_dw, _ = self.ln_prelude.backward(d_p)
+            _add_grads(dw, 'ln_prelude', {'weight': ln_prelude_dw})
             for i in reversed(range(self.prelude_layers)):
                 _restore_caches(cache['prelude_snapshots'][i])
                 d_x, block_dw, block_db = self.prelude[i].backward(d_x)
@@ -1284,13 +1485,15 @@ class Recurloop(Module):
 
             # Streams: [e, e + alpha a].
             d_e = d_x[:, :, 0] + d_x[:, :, 1]
-            d_a = self.feedback_strength * d_x[:, :, 1]
-            _restore_caches(cache['feedback_snapshot'])
-            d_e_gate, d_shifted, feedback_dw, feedback_db = \
-                self.feedback.backward(d_a)
-            _add_grads(dw, 'feedback', feedback_dw)
-            _add_grads(db, 'feedback', feedback_db)
-            d_e = d_e + d_e_gate
+            d_shifted = None
+            if cache['feedback_snapshot'] is not None:
+                d_a = self.feedback_strength * d_x[:, :, 1]
+                _restore_caches(cache['feedback_snapshot'])
+                d_e_gate, d_shifted, feedback_dw, feedback_db = \
+                    self.feedback.backward(d_a)
+                _add_grads(dw, 'feedback', feedback_dw)
+                _add_grads(db, 'feedback', feedback_db)
+                d_e = d_e + d_e_gate
 
             _restore_caches(cache['embedding_snapshot'])
             _, d_embedding = self.token_embedding.backward(
@@ -1298,7 +1501,7 @@ class Recurloop(Module):
             _add_grads(dw, 'token_embedding', {'weight': d_embedding})
 
             # Unshift: position t of prev_h fed position t + 1.
-            if pass_index > 0:
+            if pass_index > 0 and d_shifted is not None:
                 d_final_feedback = np.concatenate(
                     [d_shifted[:, 1:],
                      np.zeros(tuple(d_shifted.shape[:1]) + (1, self.embed_dim))],
@@ -1324,7 +1527,10 @@ class Recurloop(Module):
 
         Every step reruns all passes, so position t always receives
         feedback from the exact final hidden state of position t - 1
-        in the previous pass. ``temperature=0`` is greedy decoding.
+        in the previous pass. Core initial states are sampled once
+        for the prompt and extended by one column per generated
+        token, keeping earlier positions fixed. ``temperature=0``
+        is greedy decoding.
         """
         was_training = self.training
         self.eval()
@@ -1333,9 +1539,15 @@ class Recurloop(Module):
             if tokens.ndim == 1:
                 tokens = tokens[None, :]
             rng = rng if rng is not None else _host_np.random.default_rng()
+            shape = tokens.shape + (self.embed_dim,)
+            initial_states = [
+                self.sample_initial_state(shape, rng=rng)
+                for _ in range(num_passes)
+            ]
             for _ in range(max_new_tokens):
                 logits = _host_np.asarray(
-                    self(tokens, num_passes=num_passes))[:, -1, :]
+                    self(tokens, num_passes=num_passes,
+                         initial_states=initial_states))[:, -1, :]
                 if temperature <= 0:
                     next_token = _host_np.argmax(logits, axis=-1, keepdims=True)
                 else:
@@ -1356,6 +1568,13 @@ class Recurloop(Module):
                     next_token = _host_np.array([
                         [rng.choice(len(row), p=row)] for row in probs])
                 tokens = _host_np.concatenate([tokens, next_token], axis=1)
+                column_shape = (tokens.shape[0], 1, self.embed_dim)
+                initial_states = [
+                    _host_np.concatenate(
+                        [state, self.sample_initial_state(column_shape, rng=rng)],
+                        axis=1)
+                    for state in initial_states
+                ]
                 if eos_token_id is not None and tokens.shape[0] == 1 \
                         and int(next_token[0, 0]) == eos_token_id:
                     break

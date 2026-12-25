@@ -69,9 +69,13 @@ class LayerNorm(Module):
         dx = dx_flat.reshape(self.input.shape)
         
         if self.elementwise_affine:
-            dw = np.sum(dz * x_hat.reshape(self.input.shape), axis=(0,1))
+            # Reduce over every axis except the normalized shape, so
+            # inputs with extra leading dimensions (e.g. streams)
+            # also produce correctly shaped affine gradients.
+            reduce_axes = tuple(range(dz.ndim - len(self.normalized_shape)))
+            dw = np.sum(dz * x_hat.reshape(self.input.shape), axis=reduce_axes)
             if self.bias is not None:
-                db = np.sum(dz, axis=(0,1))
+                db = np.sum(dz, axis=reduce_axes)
         
         return dx, dw, db
         

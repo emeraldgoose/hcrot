@@ -28,7 +28,8 @@ class RotaryEmbedding(Module):
     def __init__(self,
                  head_dim: int,
                  max_seq_len: Optional[int] = None,
-                 base: float = 50000.0
+                 base: float = 50000.0,
+                 interleaved: bool = False
         ) -> None:
         super().__init__()
         if head_dim % 2 != 0:
@@ -36,6 +37,10 @@ class RotaryEmbedding(Module):
         self.head_dim = head_dim
         self.max_seq_len = max_seq_len
         self.base = base
+        # interleaved=True rotates adjacent pairs (2i, 2i + 1) as in
+        # the official Recurloop code; the default half-split pairs
+        # (i, i + head_dim / 2) as in Huginn.
+        self.interleaved = interleaved
         self._cos_cache = {}
         self._sin_cache = {}
         self._last_start_pos = 0
@@ -53,15 +58,23 @@ class RotaryEmbedding(Module):
             theta = self.base ** (-2 * i / self.head_dim)
             positions = _host_np.arange(start_pos, start_pos + seq_len, dtype=_host_np.float64)
             angles = positions[:, None] * theta[None, :]  # (seq_len, head_dim/2)
-            # Half-split convention: duplicate cos/sin across both halves.
-            cos = _host_np.concatenate([_host_np.cos(angles)] * 2, axis=-1)
-            sin = _host_np.concatenate([_host_np.sin(angles)] * 2, axis=-1)
+            if self.interleaved:
+                # Adjacent-pair convention: repeat each angle twice.
+                cos = _host_np.repeat(_host_np.cos(angles), 2, axis=-1)
+                sin = _host_np.repeat(_host_np.sin(angles), 2, axis=-1)
+            else:
+                # Half-split convention: duplicate cos/sin across halves.
+                cos = _host_np.concatenate([_host_np.cos(angles)] * 2, axis=-1)
+                sin = _host_np.concatenate([_host_np.sin(angles)] * 2, axis=-1)
             self._cos_cache[key] = cos.astype(_host_np.float32)
             self._sin_cache[key] = sin.astype(_host_np.float32)
         return asarray(self._cos_cache[key]), asarray(self._sin_cache[key])
 
-    @staticmethod
-    def _rotate_half(x: NDArray) -> NDArray:
+    def _rotate_half(self, x: NDArray) -> NDArray:
+        if self.interleaved:
+            pairs = x.reshape(x.shape[:-1] + (x.shape[-1] // 2, 2))
+            rotated = np.stack([-pairs[..., 1], pairs[..., 0]], axis=-1)
+            return rotated.reshape(x.shape)
         half = x.shape[-1] // 2
         x1 = x[..., :half]
         x2 = x[..., half:]
