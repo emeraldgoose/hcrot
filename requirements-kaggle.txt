@@ -1,0 +1,4 @@
+# Kaggle Recurloop training (torch is preinstalled on Kaggle).
+datasets
+tokenizers<1.0
+numpy
