@@ -61,6 +61,11 @@ def main() -> None:
                         help='per GPU (32 OOMs on Kaggle T4 16GB)')
     parser.add_argument('--grad-accum', type=int, default=2)
     parser.add_argument('--seq-len', type=int, default=512)
+    parser.add_argument('--core-iterations', type=int, default=8,
+                        help='core loop depth T (official default 8; '
+                             'lower values such as 4 trade depth '
+                             'for speed; checkpoints do not resume '
+                             'across T values)')
     parser.add_argument('--lr', type=float, default=6e-4)
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--no-compile', action='store_true',
@@ -111,6 +116,7 @@ def main() -> None:
     if args.prepare_only:
         return
     model_config = RecurloopConfig(
+        core_iterations=args.core_iterations,
         gradient_checkpointing=args.gradient_checkpointing)
     benchmark = args.benchmark_steps > 0
     train_config = TrainConfig(
