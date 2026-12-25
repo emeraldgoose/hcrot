@@ -31,8 +31,8 @@ class TrainConfig:
     data_dir: str = 'data/elice-ko'
     output_dir: str = 'checkpoints/recurloop-ko'
     seq_len: int = 512
-    batch_size: int = 16          # per GPU
-    grad_accum: int = 2           # effective batch 16*2*2 GPUs = 64
+    batch_size: int = 32          # per GPU
+    grad_accum: int = 1           # effective batch 32*1*2 GPUs = 64
     max_steps: int = 30000        # optimizer steps
     lr: float = 6e-4
     min_lr_ratio: float = 0.1
@@ -43,6 +43,8 @@ class TrainConfig:
     save_every: int = 500
     seed: int = 0
     smoke: bool = False
+    compile: bool = True          # torch.compile on CUDA
+    log_every: int = 50
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -131,11 +133,14 @@ def compute_loss(model, inputs, targets, num_passes: int,
     boundary feedback masking is derived inside the model.
     """
     all_logits = model(inputs, num_passes=num_passes,
-                       return_all_passes=True, update=update, rank=rank)
+                       return_all_passes=True, update=update, rank=rank,
+                       first_pass_logits=False)
     losses = []
     for logits in all_logits[1:]:
+        # No .float() copy of the (bsz*seq, vocab) logits: autocast
+        # already runs cross-entropy in fp32.
         losses.append(F.cross_entropy(
-            logits.reshape(-1, logits.shape[-1]).float(),
+            logits.reshape(-1, logits.shape[-1]),
             targets.reshape(-1)))
     return torch.stack(losses).mean()
 
@@ -146,18 +151,26 @@ def evaluate(model, blocks: EpochBlocks, batch_size: int,
     was_training = model.training
     model.eval()
     blocks.seek(0)
-    total = 0.0
+    total = None
     for _ in range(batches):
         inputs, targets = blocks.next_batch(batch_size)
-        inputs_t = torch.as_tensor(inputs, device=device)
-        targets_t = torch.as_tensor(targets, device=device)
+        inputs_t = _to_device(inputs, device)
+        targets_t = _to_device(targets, device)
         with torch.autocast(device_type=device.type, dtype=amp_dtype(device),
                             enabled=device.type == 'cuda'):
             loss = compute_loss(model, inputs_t, targets_t, num_passes=2)
-        total += float(loss)
+        total = loss.detach() if total is None else total + loss.detach()
     if was_training:
         model.train()
-    return total / batches
+    return float(total) / batches
+
+
+def _to_device(array, device):
+    """NumPy batch to device tensor via pinned memory when on CUDA."""
+    tensor = torch.from_numpy(np.ascontiguousarray(array))
+    if device.type == 'cuda':
+        return tensor.pin_memory().to(device, non_blocking=True)
+    return tensor.to(device)
 
 
 def require_cuda_for_distributed(world_size: int) -> None:
@@ -193,9 +206,20 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
 
     model = Recurloop(model_config).to(device)
     if distributed:
+        # broadcast_buffers=False: the only buffers are cached RoPE
+        # tables, identical on every rank; broadcasting them each
+        # forward is pure synchronization overhead.
         model = torch.nn.parallel.DistributedDataParallel(
-            model, device_ids=[local_rank])
+            model, device_ids=[local_rank], broadcast_buffers=False)
     raw_model = model.module if distributed else model
+    # Compile the (possibly DDP-wrapped) training module; checkpoints
+    # still read raw_model.state_dict(), so no _orig_mod prefix leaks
+    # into saved weights. If compilation fails on the first step we
+    # fall back to the eager module and retry that step.
+    train_model = model
+    compile_active = bool(train_config.compile and device.type == 'cuda')
+    if compile_active:
+        train_model = torch.compile(model)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=train_config.lr,
         betas=(0.9, 0.95), weight_decay=train_config.weight_decay,
@@ -240,23 +264,41 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
             group['lr'] = lr
         optimizer.zero_grad(set_to_none=True)
         num_passes = passes_for_step(step)
-        loss_value = 0.0
-        for micro in range(train_config.grad_accum):
-            inputs, targets = train_blocks.next_batch(train_config.batch_size)
-            # Skip other ranks' blocks so ranks never share data.
-            for _ in range(world_size - 1):
-                train_blocks.next_batch(train_config.batch_size)
-            inputs_t = torch.as_tensor(inputs, device=device)
-            targets_t = torch.as_tensor(targets, device=device)
-            with torch.autocast(device_type=device.type,
-                                dtype=amp_dtype(device),
-                                enabled=device.type == 'cuda'):
-                loss = compute_loss(
-                    model, inputs_t, targets_t, num_passes,
-                    update=step * train_config.grad_accum + micro,
-                    rank=rank)
-            scaler.scale(loss / train_config.grad_accum).backward()
-            loss_value += float(loss.detach()) / train_config.grad_accum
+        loss_total = None
+        try:
+            for micro in range(train_config.grad_accum):
+                inputs, targets = train_blocks.next_batch(
+                    train_config.batch_size)
+                # Skip other ranks' blocks so ranks never share data;
+                # skip() advances the cursor without materializing.
+                train_blocks.skip(
+                    (world_size - 1) * train_config.batch_size)
+                inputs_t = _to_device(inputs, device)
+                targets_t = _to_device(targets, device)
+                with torch.autocast(device_type=device.type,
+                                    dtype=amp_dtype(device),
+                                    enabled=device.type == 'cuda'):
+                    loss = compute_loss(
+                        train_model, inputs_t, targets_t, num_passes,
+                        update=step * train_config.grad_accum + micro,
+                        rank=rank)
+                scaler.scale(loss / train_config.grad_accum).backward()
+                detached = loss.detach() / train_config.grad_accum
+                loss_total = detached if loss_total is None \
+                    else loss_total + detached
+        except Exception:
+            if not compile_active:
+                raise
+            # Compilation failed (e.g. Triton unavailable): fall back
+            # to eager, restore the data cursor, retry this step.
+            log('torch.compile failed; falling back to eager execution')
+            compile_active = False
+            train_model = model
+            optimizer.zero_grad(set_to_none=True)
+            train_blocks.seek(
+                step * train_config.batch_size * train_config.grad_accum
+                * world_size + rank * train_config.batch_size)
+            continue
         scaler.unscale_(optimizer)
         grad_norm = torch.nn.utils.clip_grad_norm_(
             model.parameters(), train_config.grad_clip)
@@ -264,7 +306,9 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
         scaler.update()
         step += 1
         tokens_seen += tokens_per_step
-        if step % 50 == 0 or step == 1:
+        if step % train_config.log_every == 0 or step == 1:
+            # Only sync to host when actually logging.
+            loss_value = float(loss_total)
             elapsed = time.time() - started
             log(f'step {step}/{train_config.max_steps} '
                 f'log ppl {loss_value:.4f} lr {lr:.2e} '

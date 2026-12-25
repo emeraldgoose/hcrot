@@ -57,11 +57,22 @@ def main() -> None:
     parser.add_argument('--data-dir', default='data/elice-ko')
     parser.add_argument('--output-dir', default='checkpoints/recurloop-ko')
     parser.add_argument('--max-steps', type=int, default=30_000)
-    parser.add_argument('--batch-size', type=int, default=16)
-    parser.add_argument('--grad-accum', type=int, default=2)
+    parser.add_argument('--batch-size', type=int, default=32)
+    parser.add_argument('--grad-accum', type=int, default=1)
     parser.add_argument('--seq-len', type=int, default=512)
     parser.add_argument('--lr', type=float, default=6e-4)
     parser.add_argument('--prepare-only', action='store_true')
+    parser.add_argument('--no-compile', action='store_true',
+                        help='disable torch.compile')
+    parser.add_argument('--gradient-checkpointing',
+                        action=argparse.BooleanOptionalAction, default=True,
+                        help='recompute block activations in backward '
+                             '(default on; try off with --batch-size 16 '
+                             '--grad-accum 2 for speed if memory fits)')
+    parser.add_argument('--benchmark-steps', type=int, default=0,
+                        help='run this many steps without saving or '
+                             'evaluating, logging every 5 steps, to '
+                             'measure tokens/s before committing budget')
     parser.add_argument('--no-resume', action='store_true')
     args = parser.parse_args()
 
@@ -92,12 +103,20 @@ def main() -> None:
           f"val {metadata['val_tokens']:,} tokens")
     if args.prepare_only:
         return
-    model_config = RecurloopConfig(gradient_checkpointing=True)
+    model_config = RecurloopConfig(
+        gradient_checkpointing=args.gradient_checkpointing)
+    benchmark = args.benchmark_steps > 0
     train_config = TrainConfig(
         data_dir=args.data_dir, output_dir=args.output_dir,
         seq_len=args.seq_len, batch_size=args.batch_size,
-        grad_accum=args.grad_accum, max_steps=args.max_steps, lr=args.lr)
-    train(model_config, train_config, resume=not args.no_resume)
+        grad_accum=args.grad_accum,
+        max_steps=args.benchmark_steps if benchmark else args.max_steps,
+        lr=args.lr, compile=not args.no_compile,
+        log_every=5 if benchmark else 50,
+        eval_every=10 ** 9 if benchmark else 500,
+        save_every=10 ** 9 if benchmark else 500)
+    train(model_config, train_config,
+          resume=not args.no_resume and not benchmark)
 
 
 if __name__ == '__main__':

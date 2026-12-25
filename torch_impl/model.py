@@ -69,7 +69,10 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
+        # Run in fp32: under AMP the half input / float weight pair
+        # blocks the fused kernel and warns on every call.
+        return F.rms_norm(
+            x.float(), (x.shape[-1],), self.weight, self.eps).to(x.dtype)
 
 
 def apply_rope(x, base: float = 50000.0, start_pos: int = 0):
@@ -105,28 +108,59 @@ class CausalSelfAttention(nn.Module):
         self.k_proj = nn.Linear(dim, dim, bias=False)
         self.v_proj = nn.Linear(dim, dim, bias=False)
         self.out_proj = nn.Linear(dim, dim, bias=False)
+        # Cached RoPE tables (rebuilt only when seq/dtype/device change).
+        self.register_buffer('_rope_cos', torch.empty(0), persistent=False)
+        self.register_buffer('_rope_sin', torch.empty(0), persistent=False)
+
+    def _rope(self, x, seq, start_pos):
+        cos = self._rope_cos
+        if cos.shape[0] < start_pos + seq or cos.dtype != x.dtype \
+                or cos.device != x.device:
+            theta = self.rope_base ** (-2 * torch.arange(
+                self.head_dim // 2, dtype=torch.float32,
+                device=x.device) / self.head_dim)
+            positions = torch.arange(
+                start_pos + seq, dtype=torch.float32, device=x.device)
+            angles = positions[:, None] * theta[None, :]
+            self._rope_cos = torch.repeat_interleave(
+                angles.cos(), 2, dim=-1).to(x.dtype)
+            self._rope_sin = torch.repeat_interleave(
+                angles.sin(), 2, dim=-1).to(x.dtype)
+            cos = self._rope_cos
+        return (cos[start_pos:start_pos + seq],
+                self._rope_sin[start_pos:start_pos + seq])
+
+    def _apply_rope(self, x, start_pos):
+        cos, sin = self._rope(x, x.shape[-2], start_pos)
+        pairs = x.reshape(x.shape[:-1] + (self.head_dim // 2, 2))
+        rotated = torch.stack([-pairs[..., 1], pairs[..., 0]], dim=-1)
+        return x * cos + rotated.reshape(x.shape) * sin
 
     def _split(self, x):
         bsz, seq, _ = x.shape
         return x.reshape(bsz, seq, self.num_heads, self.head_dim).transpose(1, 2)
 
+    def _causal_mask(self, seq, start_pos, device):
+        rows = torch.arange(start_pos, start_pos + seq, device=device)
+        cols = torch.arange(seq, device=device)
+        return torch.where(
+            cols[None, :] <= rows[:, None], 0.0, float('-inf'))
+
     def forward(self, x, start_pos: int = 0):
-        q = apply_rope(self._split(self.q_proj(x)), self.rope_base, start_pos)
-        k = apply_rope(self._split(self.k_proj(x)), self.rope_base, start_pos)
+        q = self._apply_rope(self._split(self.q_proj(x)), start_pos)
+        k = self._apply_rope(self._split(self.k_proj(x)), start_pos)
         # Weightless QK RMSNorm after RoPE, as in the official code.
         q = F.rms_norm(q, (self.head_dim,), eps=1e-6)
         k = F.rms_norm(k, (self.head_dim,), eps=1e-6)
         v = self._split(self.v_proj(x))
-        # Manual attention keeps the XSA projection exact and matches
-        # the hcrot implementation; SDPA would hide the value vectors.
-        scores = (q @ k.transpose(-1, -2)) / math.sqrt(self.head_dim)
-        seq = x.shape[1]
-        mask = torch.triu(
-            torch.ones(seq, seq, dtype=torch.bool, device=x.device), diagonal=1)
-        scores = scores.masked_fill(mask, float('-inf'))
-        weights = torch.softmax(scores.float(), dim=-1).to(x.dtype)
-        weights = weights.masked_fill(mask, 0.0)
-        head_output = weights @ v
+        # SDPA computes the same causal softmax attention; the value
+        # vectors stay available for the XSA projection below. The
+        # explicit scale matches hcrot (SDPA's default is 1/sqrt(E)).
+        head_output = F.scaled_dot_product_attention(
+            q, k, v, is_causal=(start_pos == 0),
+            attn_mask=None if start_pos == 0 else self._causal_mask(
+                x.shape[1], start_pos, x.device),
+            scale=1.0 / math.sqrt(self.head_dim))
         if self.exclusive:
             coeff = (head_output * v).sum(-1, keepdim=True) / (
                 (v * v).sum(-1, keepdim=True).clamp(min=1e-20))
@@ -168,7 +202,11 @@ class StreamMixer(nn.Module):
         self.dynamic_beta_scale = nn.Parameter(torch.full((1,), 0.01))
 
     def coefficients(self, h):
-        z = self.layer_norm(h)
+        # fp32 LayerNorm avoids the AMP dtype-mismatch slow path.
+        z = F.layer_norm(
+            h.float(), (self.embed_dim,),
+            self.layer_norm.weight, self.layer_norm.bias,
+            self.layer_norm.eps).to(h.dtype)
         a = self.static_alpha + self.dynamic_alpha_scale * torch.tanh(
             z @ self.dynamic_alpha_fn)
         b = self.static_beta + self.dynamic_beta_scale * torch.tanh(
@@ -176,13 +214,16 @@ class StreamMixer(nn.Module):
         return a, b
 
     def forward_pre(self, h):
-        a, _ = self.coefficients(h)
+        # Cache coefficients: forward_post needs the same router
+        # output for the same h, so compute it once per sublayer.
+        a, b = self.coefficients(h)
+        self._cached_beta = b
         y = a.transpose(-1, -2) @ h
         self._residual = y[..., 1:, :]
         return y[..., 0, :]
 
     def forward_post(self, h, y):
-        _, b = self.coefficients(h)
+        b = self._cached_beta
         return self._residual + b[..., :, None] * y[..., None, :]
 
 
@@ -337,9 +378,13 @@ class Recurloop(nn.Module):
         # Official seeding protocol: fresh state per update/pass/rank,
         # deterministic for a fixed update (evaluation).
         seed = 42 + 100003 * int(update) + 101 * int(rank) + 1009 * pass_index
-        generator = torch.Generator(device='cpu').manual_seed(seed)
+        # Sample on the training device: CPU trunc_normal plus a
+        # host-to-device copy of (bsz, seq, D) every pass was a
+        # measurable stall. Same distribution and seed protocol;
+        # the exact draws differ from the CPU generator.
+        generator = torch.Generator(device=device).manual_seed(seed)
         return self.sample_initial_state(
-            shape, generator=generator, device='cpu').to(device)
+            shape, generator=generator, device=device)
 
     def _boundary_mask(self, tokens):
         """Feedback multiplier (bsz, seq, 1): 0 at document boundaries."""
@@ -354,7 +399,8 @@ class Recurloop(nn.Module):
                 boundary, 0.0, 1.0).float()
         return mask
 
-    def _run_pass(self, tokens, prev_h, feedback_mask, initial_state):
+    def _run_pass(self, tokens, prev_h, feedback_mask, initial_state,
+                  compute_logits=True):
         cfg = self.config
         e = self.token_embedding(tokens) * self.embedding_scale
         if prev_h is None:
@@ -386,7 +432,11 @@ class Recurloop(nn.Module):
         for block in self.coda:
             y = self._maybe_checkpoint(block, y)
         final_hidden = self.ln_f(y.sum(dim=2))
-        logits = final_hidden @ self.token_embedding.weight.T
+        # Pass 1 only feeds its hidden state forward; skipping the
+        # vocab head there saves a (bsz, seq, vocab) matmul and the
+        # matching cross-entropy buffer every step.
+        logits = final_hidden @ self.token_embedding.weight.T \
+            if compute_logits else None
         return logits, final_hidden
 
     def forward(self,
@@ -396,7 +446,8 @@ class Recurloop(nn.Module):
                 return_all_passes: bool = False,
                 update: int = 0,
                 rank: int = 0,
-                initial_states=None):
+                initial_states=None,
+                first_pass_logits: bool = True):
         if num_passes < 1:
             raise ValueError('num_passes must be at least 1')
         if feedback_mask is None:
@@ -410,7 +461,8 @@ class Recurloop(nn.Module):
                 shape, pass_index, update, rank, initial_states,
                 tokens.device)
             logits, prev_h = self._run_pass(
-                tokens, prev_h, feedback_mask, initial_state)
+                tokens, prev_h, feedback_mask, initial_state,
+                compute_logits=first_pass_logits or pass_index > 0)
             all_logits.append(logits)
         if return_all_passes:
             return all_logits

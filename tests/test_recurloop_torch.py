@@ -103,6 +103,46 @@ class TestRecurloopTorchEquivalence(unittest.TestCase):
             self.assertTrue(np.allclose(converted[name], value, atol=1e-6),
                             name)
 
+    def test_sdpa_attention_matches_manual_reference(self):
+        # SDPA path vs explicit scores/softmax, XSA included.
+        import math
+
+        import torch.nn.functional as F
+
+        from torch_impl.model import CausalSelfAttention, RecurloopConfig
+
+        torch.manual_seed(0)
+        config = RecurloopConfig(
+            vocab_size=40, embed_dim=32, num_heads=4,
+            prelude_layers=1, core_layers=1, coda_layers=1,
+            hidden_dim=64, core_iterations=1)
+        attn = CausalSelfAttention(config)
+        x = torch.randn(2, 9, 32, requires_grad=True)
+        out = attn(x)
+        out.sum().backward()
+        grad_sdpa = x.grad.clone()
+        x.grad = None
+
+        q = attn._apply_rope(attn._split(attn.q_proj(x)), 0)
+        k = attn._apply_rope(attn._split(attn.k_proj(x)), 0)
+        q = F.rms_norm(q, (attn.head_dim,), eps=1e-6)
+        k = F.rms_norm(k, (attn.head_dim,), eps=1e-6)
+        v = attn._split(attn.v_proj(x))
+        scores = (q @ k.transpose(-1, -2)) / math.sqrt(attn.head_dim)
+        mask = torch.triu(
+            torch.ones(9, 9, dtype=torch.bool), diagonal=1)
+        weights = torch.softmax(
+            scores.masked_fill(mask, float('-inf')), dim=-1)
+        head = weights @ v
+        coeff = (head * v).sum(-1, keepdim=True) / (
+            (v * v).sum(-1, keepdim=True).clamp(min=1e-20))
+        head = head - coeff * v
+        ref = attn.out_proj(
+            head.transpose(1, 2).reshape(2, 9, -1))
+        ref.sum().backward()
+        self.assertLess(float((out - ref).abs().max()), 1e-5)
+        self.assertLess(float((grad_sdpa - x.grad).abs().max()), 1e-5)
+
     def test_pass_schedule_matches(self):
         from torch_impl.model import passes_for_step
         self.assertEqual([passes_for_step(i) for i in range(9)],

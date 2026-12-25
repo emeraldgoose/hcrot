@@ -244,6 +244,7 @@ class EpochBlocks:
         if self.total_blocks == 0:
             raise ValueError('shards too small for one epoch block')
         self.total_tokens = sum(len(shard) for shard in self.shards)
+        self._boundaries = np.cumsum(self.block_counts)
         self._epoch = 0
         self._cursor = 0
         self._perm = self._permutation(0)
@@ -264,13 +265,25 @@ class EpochBlocks:
         self._perm = self._permutation(self._epoch)
 
     def _block(self, block_id: int) -> np.ndarray:
-        boundaries = np.cumsum(self.block_counts)
-        shard_id = int(np.searchsorted(boundaries, block_id, side='right'))
-        offset = block_id - (boundaries[shard_id - 1] if shard_id else 0)
+        shard_id = int(np.searchsorted(
+            self._boundaries, block_id, side='right'))
+        offset = block_id - (self._boundaries[shard_id - 1]
+                             if shard_id else 0)
         start = int(offset) * self.seq_len
         return np.asarray(
             self.shards[shard_id][start:start + self.seq_len + 1],
             dtype=np.int64)
+
+    def skip(self, count: int) -> None:
+        """Advance past ``count`` blocks without materializing them."""
+        while count > 0:
+            take = min(count, self.total_blocks - self._cursor)
+            self._cursor += take
+            count -= take
+            if self._cursor == self.total_blocks:
+                self._epoch += 1
+                self._cursor = 0
+                self._perm = self._permutation(self._epoch)
 
     def next_batch(self, batch_size: int) -> Tuple[np.ndarray, np.ndarray]:
         """Next (inputs, targets), each (batch_size, seq_len) int64."""

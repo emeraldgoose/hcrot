@@ -108,13 +108,26 @@ $b = b_{\mathrm{static}} + \beta_{\mathrm{scale}} \tanh(Z \Phi_\beta)$, $b \in \
 
 공식 core depth $T = 8$을 유지하면 연산량이 이전 $T = 4$ 설정보다 약 1.7배 늘어납니다. pass당 블록 적용은 prelude 2 + core $8 \times 2$ + coda 2 = 20회, 평균 pass 2.125회라 토큰당 약 42.5 블록-토큰입니다. forward 약 1.2 GFLOP/token, 학습(forward+backward) 약 3.5 GFLOP/token으로 추정합니다(attention 항 포함, 근사).
 
-T4 x2의 fp16 peak는 합쳐 약 130 TFLOPS입니다. T4는 Turing이라 bf16 텐서 코어가 없어 fp16 + GradScaler를 씁니다(Ampere 이상에서는 bf16). 실효 MFU를 15–25%로 잡으면 처리량은 **초당 약 5,600–9,300 토큰**으로 추정됩니다. 이 추정은 실측이 아니며, 첫 세션에서 실제 tokens/s를 확인해야 합니다.
+T4 x2의 fp16 peak는 합쳐 약 130 TFLOPS입니다. T4는 Turing이라 bf16 텐서 코어가 없어 fp16 + GradScaler를 씁니다(Ampere 이상에서는 bf16).
 
-- 1B 토큰(약 10 tokens/parameter): 약 30–50시간. Kaggle 주 30 GPU시간 쿼터를 넘길 수 있어 1–2주에 걸쳐 세션을 나눠야 합니다.
+첫 실측(2026-12-25, 최적화 전)은 **2,762 tokens/s**였습니다. 1B 토큰이면 약 100시간으로, 주 30 GPU시간 쿼터로는 감당이 안 돼 실행을 취소하고 아래 최적화를 적용했습니다.
+
+- attention을 수동 scores/softmax에서 SDPA(fused)로 교체(XSA 투영 제거는 그대로)
+- loss에 쓰이지 않는 pass 1의 vocab head와 cross-entropy 버퍼를 건너뜀
+- core 초기 상태를 CPU가 아닌 GPU에서 샘플링
+- Dynamic HC 라우터 계수를 sublayer당 한 번만 계산(기존 2회)
+- RMSNorm/LayerNorm을 fp32로 실행해 AMP dtype 불일치 경고와 비융합 경로 제거
+- RoPE 테이블 캐시, DDP buffer broadcast 비활성화
+- `torch.compile` 기본 on(실패 시 eager로 자동 폴백), 마이크로배치 32/GPU × grad accum 1로 확대
+- 호스트 동기화 제거(loss는 로깅 시점에만 변환), 타 rank 블록은 materialize 없이 skip, pinned memory 비동기 전송
+
+최적화 후 처리량은 아직 실측 전입니다. 노트북의 벤치마크 셀(`--benchmark-steps 30`)로 본 학습 전에 측정하세요. 1B 토큰을 주간 쿼터 30시간 안에 넣으려면 약 9,300 tokens/s 이상이 필요합니다. gradient checkpointing은 기본 on이며, `--no-gradient-checkpointing --batch-size 16 --grad-accum 2` 조합이 메모리에 들어가면 더 빠를 수 있어 벤치마크로 비교할 가치가 있습니다.
+
+- 1B 토큰(약 10 tokens/parameter): 실측 처리량으로 다시 계산해야 합니다.
 - 처리량이 추정 하한에 가까우면 토큰 예산을 줄이는 편이 낫습니다. 단, 예산이 LR 스케줄 지평을 정하므로 학습 초반에 결정해야 합니다.
 - $T$를 줄이면 처리량은 늘지만 공식 구조에서 멀어집니다. 기본값은 공식대로 8로 두고, 조정은 실측 뒤에 합니다.
 
-유효 배치 32,768 토큰(16/GPU × grad accum 2 × 2 GPU × seq 512)이면 1B 토큰은 30,518 스텝입니다. 체크포인트는 500 스텝마다 원자적으로 저장합니다. 세션이 끝나면 `/kaggle/working`이 초기화되므로, 닫기 전에 체크포인트를 Dataset으로 저장하거나 다운로드해야 합니다. 토크나이저와 데이터 샤드(약 2GB)는 첫 준비 후 Kaggle Dataset으로 저장해 두세요. 다음 세션에서 그 Dataset을 Add Input으로 붙이면 노트북 설정 셀이 `/kaggle/input` 아래 캐시(`metadata.json` + `train_*.bin`/`val_*.bin` + `tokenizer-recurloop.json`)를 자동으로 찾아 읽기 전용으로 재사용하고, 데이터 준비 셀을 건너뜁니다. 캐시가 없으면 기존처럼 `/kaggle/working`에 새로 준비합니다.
+유효 배치 32,768 토큰(32/GPU × grad accum 1 × 2 GPU × seq 512)이면 1B 토큰은 30,518 스텝입니다. 체크포인트는 500 스텝마다 원자적으로 저장합니다. 세션이 끝나면 `/kaggle/working`이 초기화되므로, 닫기 전에 체크포인트를 Dataset으로 저장하거나 다운로드해야 합니다. 토크나이저와 데이터 샤드(약 2GB)는 첫 준비 후 Kaggle Dataset으로 저장해 두세요. 다음 세션에서 그 Dataset을 Add Input으로 붙이면 노트북 설정 셀이 `/kaggle/input` 아래 캐시(`metadata.json` + `train_*.bin`/`val_*.bin` + `tokenizer-recurloop.json`)를 자동으로 찾아 읽기 전용으로 재사용하고, 데이터 준비 셀을 건너뜁니다. 캐시가 없으면 기존처럼 `/kaggle/working`에 새로 준비합니다.
 
 ## 논문과의 차이 (남은 명시적 선택)
 
