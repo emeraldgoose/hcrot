@@ -10,6 +10,7 @@ from .norm import LayerNorm, GroupNorm, RMSNorm
 from .rope import RotaryEmbedding
 from .mlp import SwiGLU
 from .huginn import CausalSelfAttention, SandwichBlock, Huginn
+from .recurloop import FeedbackGate, RecurBlock, Recurloop, StreamMixer, passes_for_step
 from .diffusion import ResidualBlock, Attention, Upsample, UNetModel
 from .diffusion_scheduler import DDPMScheduler, FlowMatchEulerDiscreteScheduler
 from .gpt import GPTEmbedding, GPTBlock
@@ -25,6 +26,7 @@ __all__ = [
     'Module', 'Sequential', 'ModuleList', 'Parameter', "ModuleDict",
     'LayerNorm', 'GroupNorm', 'RMSNorm', 'RotaryEmbedding', 'SwiGLU',
     'CausalSelfAttention', 'SandwichBlock', 'Huginn',
+    'FeedbackGate', 'RecurBlock', 'Recurloop', 'StreamMixer', 'passes_for_step',
     'ResidualBlock', 'Attention', 'Upsample', 'UNetModel',
     'DDPMScheduler', 'FlowMatchEulerDiscreteScheduler',
     'GPTEmbedding', 'GPTBlock'

@@ -51,7 +51,7 @@ class Optimizer:
 
         # A model that is itself a single dict-gradient module (e.g. a
         # bare Huginn) has no wrapper for the graph walk below to find.
-        if isinstance(self.model, Huginn):
+        if isinstance(self.model, (Huginn, Recurloop)):
             dw, db = self.model.backward(dz)
             self._apply_dict_grads(self.model, '', dw, db)
             self._eval_parameters()
@@ -131,7 +131,7 @@ class Optimizer:
                 else:
                     dz, _, _ = module.backward(dz)
             
-            elif isinstance(module, Huginn):
+            elif isinstance(module, (Huginn, Recurloop)):
                 dw, db = module.backward(dz)
                 self._apply_dict_grads(module, name, dw, db)
 
@@ -154,10 +154,15 @@ class Optimizer:
 
     def _apply_dict_grads(self, module, name, dw, db) -> None:
         for k, v in {**dw, **db}.items():
-            i = k.rindex('.')
-            module_name, param = k[:i], k[i+1:]
+            if '.' in k:
+                i = k.rindex('.')
+                module_name, param = k[:i], k[i+1:]
+                submodule = module.get_submodule(module_name)
+            else:
+                # Root-level parameter (e.g. Recurloop decay_raw).
+                param = k
+                submodule = module
             key = f'{name}.{k}' if name else k
-            submodule = module.get_submodule(module_name)
             new_weight = self.weight_update(key, getattr(submodule, param), v, self.lr_rate)
             submodule.__setattr__(param, new_weight)
 
