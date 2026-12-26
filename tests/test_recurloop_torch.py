@@ -186,6 +186,20 @@ class TestRecurloopTorchEquivalence(unittest.TestCase):
                                return_value=True):
             require_cuda_for_distributed(2)
 
+    def test_session_rate_excludes_tokens_before_resume(self):
+        # Regression: the log divided tokens since step 0 by this
+        # session's elapsed time, so after resuming at step 15,000
+        # the displayed rate was inflated several-fold and useless
+        # for judging whether the run fits the session limit.
+        from torch_impl.train import session_tokens_per_second
+
+        # 1,000 steps of 32,768 tokens in one hour, resumed at 15,000.
+        rate = session_tokens_per_second(16_000, 15_000, 32_768, 3600)
+        self.assertAlmostEqual(rate, 32_768_000 / 3600)
+        # Fresh run is unchanged.
+        self.assertAlmostEqual(
+            session_tokens_per_second(1_000, 0, 32_768, 3600), rate)
+
     def test_benchmark_run_writes_no_checkpoint(self):
         # Regression: benchmark mode sets save_every huge, but the
         # final-step save still wrote latest.pt, which then blocked

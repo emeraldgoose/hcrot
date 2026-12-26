@@ -66,6 +66,19 @@ def config_fingerprint(model_config: RecurloopConfig,
         json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def session_tokens_per_second(step: int, start_step: int,
+                              tokens_per_step: int,
+                              elapsed_seconds: float) -> float:
+    """Throughput of this session only.
+
+    Counting tokens from step 0 would inflate the rate after a
+    resume: the numerator would include tokens trained in earlier
+    sessions while the denominator only covers this one.
+    """
+    session_tokens = max(0, step - start_step) * tokens_per_step
+    return session_tokens / max(elapsed_seconds, 1e-9)
+
+
 def lr_at_step(step: int, config: TrainConfig) -> float:
     if step < config.warmup_steps:
         return config.lr * (step + 1) / max(1, config.warmup_steps)
@@ -290,7 +303,7 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
         f'fingerprint={fingerprint}')
     model.train()
     started = time.time()
-    tokens_seen = step * tokens_per_step
+    start_step = step
     while step < train_config.max_steps:
         lr = lr_at_step(step, train_config)
         for group in optimizer.param_groups:
@@ -350,15 +363,16 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
         scaler.step(optimizer)
         scaler.update()
         step += 1
-        tokens_seen += tokens_per_step
         if step % train_config.log_every == 0 or step == 1:
             # Only sync to host when actually logging.
             loss_value = float(loss_total)
             elapsed = time.time() - started
+            rate = session_tokens_per_second(
+                step, start_step, tokens_per_step, elapsed)
             log(f'step {step}/{train_config.max_steps} '
                 f'log ppl {loss_value:.4f} lr {lr:.2e} '
                 f'grad_norm {float(grad_norm):.3f} passes {num_passes} '
-                f'{tokens_seen / max(elapsed, 1e-9):,.0f} tokens/s')
+                f'{rate:,.0f} tokens/s')
             history['train'].append([step, loss_value])
         if rank == 0 and step % train_config.eval_every == 0:
             val_loss = evaluate(raw_model, val_blocks,
