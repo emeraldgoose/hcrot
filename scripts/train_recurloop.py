@@ -13,6 +13,16 @@ Examples:
 Data preparation streams eliceai/korean-fineweb-edu-demo and stops
 at --token-budget; rerunning with the same budget reuses the shards,
 and training resumes from latest.pt in --output-dir.
+
+SFT (--sft) fine-tunes a pretrained checkpoint on the full
+KULLM-v2 dataset for one epoch with assistant-only loss:
+
+    torchrun --nproc_per_node=2 scripts/train_recurloop.py --sft \
+        --tokenizer /kaggle/working/data/tokenizer-recurloop.json \
+        --init-checkpoint /kaggle/working/checkpoints/recurloop-ko/latest.pt \
+        --output-dir /kaggle/working/checkpoints/recurloop-ko-sft \
+        --batch-size 8 --grad-accum 4 --core-iterations 4 \
+        --no-gradient-checkpointing
 """
 
 import argparse
@@ -86,7 +96,41 @@ def main() -> None:
                              'evaluating, logging every 5 steps, to '
                              'measure tokens/s before committing budget')
     parser.add_argument('--no-resume', action='store_true')
+    parser.add_argument('--sft', action='store_true',
+                        help='fine-tune on KULLM-v2 (full dataset, '
+                             'assistant-only loss) instead of '
+                             'pretraining')
+    parser.add_argument('--init-checkpoint',
+                        default='checkpoints/recurloop-ko/latest.pt',
+                        help='pretrained checkpoint to start SFT from')
+    parser.add_argument('--sft-epochs', type=int, default=1)
+    parser.add_argument('--sft-lr', type=float, default=1e-4)
     args = parser.parse_args()
+
+    if args.smoke and args.sft:
+        # Tiny SFT smoke: synthetic chat examples, no download.
+        from torch_impl.sft import SFTConfig, encode_example, train_sft
+
+        tokenizer_path = os.path.join(args.data_dir, 'tokenizer.json')
+        smoke_data(args.data_dir, tokenizer_path)
+        tokenizer = load_tokenizer(tokenizer_path)
+        pairs = [('한국의 수도는 어디인가요?', '', '서울입니다.'),
+                 ('1 더하기 1은?', '', '2입니다.'),
+                 ('인사해줘', '', '안녕하세요.')]
+        examples = [encode_example(tokenizer, *pair)
+                    for pair in pairs * 40]
+        model_config = RecurloopConfig(
+            vocab_size=1024, embed_dim=64, num_heads=4,
+            prelude_layers=1, core_layers=1, coda_layers=1,
+            hidden_dim=128, core_iterations=2)
+        sft_config = SFTConfig(
+            output_dir=args.output_dir, init_checkpoint='',
+            seq_len=64, batch_size=4, grad_accum=1,
+            val_examples=16, eval_every=5, save_every=5,
+            warmup_steps=2, log_every=5)
+        train_sft(model_config, sft_config, examples=examples,
+                  resume=not args.no_resume)
+        return
 
     if args.smoke:
         tokenizer_path = os.path.join(args.data_dir, 'tokenizer.json')
@@ -100,6 +144,24 @@ def main() -> None:
             seq_len=64, batch_size=4, grad_accum=1, max_steps=4,
             warmup_steps=2, eval_every=2, save_every=2, smoke=True)
         train(model_config, train_config, resume=not args.no_resume)
+        return
+
+    if args.sft:
+        from torch_impl.sft import SFTConfig, train_sft
+
+        tokenizer = load_tokenizer(args.reuse_tokenizer or args.tokenizer)
+        model_config = RecurloopConfig(
+            core_iterations=args.core_iterations,
+            gradient_checkpointing=args.gradient_checkpointing)
+        sft_config = SFTConfig(
+            output_dir=args.output_dir,
+            init_checkpoint=args.init_checkpoint,
+            seq_len=args.seq_len, batch_size=args.batch_size,
+            grad_accum=args.grad_accum, epochs=args.sft_epochs,
+            lr=args.sft_lr, compile=not args.no_compile,
+            compile_mode=args.compile_mode)
+        train_sft(model_config, sft_config, tokenizer=tokenizer,
+                  resume=not args.no_resume)
         return
 
     tokenizer_path = args.reuse_tokenizer or args.tokenizer

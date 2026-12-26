@@ -148,6 +148,18 @@ T4 x2의 fp16 peak는 합쳐 약 130 TFLOPS입니다. T4는 Turing이라 bf16 �
 
 유효 배치 32,768 토큰(16/GPU × grad accum 2 × 2 GPU × seq 512)이면 1B 토큰은 30,518 스텝입니다. 체크포인트는 500 스텝마다 원자적으로 저장합니다. 세션이 끝나면 `/kaggle/working`이 초기화되므로, 닫기 전에 체크포인트를 Dataset으로 저장하거나 다운로드해야 합니다. 토크나이저와 데이터 샤드(약 2GB)는 첫 준비 후 Kaggle Dataset으로 저장해 두세요. 다음 세션에서 그 Dataset을 Add Input으로 붙이면 노트북 설정 셀이 `/kaggle/input` 아래 캐시(`metadata.json` + `train_*.bin`/`val_*.bin` + `tokenizer-recurloop.json`)를 자동으로 찾아 읽기 전용으로 재사용하고, 데이터 준비 셀을 건너뜁니다. 캐시가 없으면 기존처럼 `/kaggle/working`에 새로 준비합니다.
 
+## 사전학습 결과와 SFT
+
+사전학습은 2026-12-26에 완료됐습니다. 최종 설정은 batch 8/GPU × grad accum 4, $T = 4$, gradient checkpointing off였고, 실측 처리량은 약 11,959 tokens/s, 1B 토큰 학습에 세션 2개(약 24시간)가 걸렸습니다. 최종 val log ppl은 step 30,500에서 **3.3368**입니다. 생성 샘플은 한국어 문장 형태가 자연스럽고 반복 루프가 크게 줄었지만, 사실 정확도는 낮고 질문에 답하기보다 비슷한 텍스트를 이어 쓰는 사전학습 모델의 동작을 보였습니다.
+
+SFT는 `torch_impl/sft.py`가 담당합니다. 데이터는 KULLM-v2(`nlpai-lab/kullm-v2`, 152,630건) 전체를 스트리밍해 seq 512에 맞는 예시를 모두 수집합니다(Huginn 때는 29,488건만 썼습니다). 형식은 사전학습 토크나이저에 예약된 특수 토큰을 그대로 씁니다.
+
+`<|begin_text|><|system|>{system}<|user|>{instruction}[\n{input}]<|assistant|>{output}<|end|>`
+
+loss는 assistant 구간(output + `<|end|>`)에만 적용하고 prompt는 가중치 0입니다. held-out 512건을 검증으로 분리해 학습에 쓰지 않으며, 검증 최고 체크포인트(`sft-best.pt`)와 재개용 최신 체크포인트(`sft-latest.pt`)를 따로 저장합니다. 학습 예시는 epoch당 정확히 한 번씩 나오고(rank·micro-step이 겹치지 않는 조각을 나눠 가짐), 마지막 부분 배치는 예시를 반복하지 않고 가중치 0인 패딩 행으로 채웁니다. supervised 토큰이 없는 배치는 loss를 건너뛰어 NaN을 막습니다.
+
+실행은 `notebooks/recurloop-sft-kaggle.ipynb`입니다. 사전학습과 같은 조합(batch 8 × grad accum 4, $T = 4$, checkpointing off), LR $10^{-4}$ cosine, 1 epoch 기준 약 2,385스텝, 실측 속도 기준 약 1.8시간으로 추정합니다. 노트북 마지막에는 Huginn과 같은 채팅 평가 12문항 셀이 있어 0/12였던 Huginn과 직접 비교할 수 있습니다.
+
 ## 논문과의 차이 (남은 명시적 선택)
 
 구조는 공식 수식을 따르지만, 아래는 공식 코드에서 확인할 수 없거나 규모에 맞춰 조정한 부분입니다. PyTorch 미러도 같은 선택을 쓰므로 두 구현끼리는 정확히 일치합니다.
@@ -169,11 +181,12 @@ T4 x2의 fp16 peak는 합쳐 약 130 TFLOPS입니다. T4는 Turing이라 bf16 �
 ## 코드
 
 - `hcrot/layers/looped.py` — hcrot 모델(수동 backward, 생성)
-- `torch_impl/model.py`, `torch_impl/data.py`, `torch_impl/train.py`, `torch_impl/convert.py`
-- `scripts/train_recurloop.py` — 데이터 준비 + 학습 CLI(스모크 포함)
-- `notebooks/recurloop-kaggle.ipynb` — Kaggle 학습
+- `torch_impl/model.py`, `torch_impl/data.py`, `torch_impl/train.py`, `torch_impl/sft.py`, `torch_impl/convert.py`
+- `scripts/train_recurloop.py` — 데이터 준비 + 사전학습/SFT CLI(스모크 포함)
+- `notebooks/recurloop-kaggle.ipynb` — Kaggle 사전학습
+- `notebooks/recurloop-sft-kaggle.ipynb` — Kaggle SFT + 채팅 평가 12문항
 - `notebooks/recurloop-inference.ipynb` — hcrot 추론(생성·채팅 형식)
-- `tests/test_recurloop.py`, `tests/test_recurloop_torch.py`, `tests/test_recurloop_mlx.py`, `tests/test_recurloop_data.py`
+- `tests/test_recurloop.py`, `tests/test_recurloop_torch.py`, `tests/test_recurloop_mlx.py`, `tests/test_recurloop_data.py`, `tests/test_recurloop_sft.py`
 
 ## Reference
 
