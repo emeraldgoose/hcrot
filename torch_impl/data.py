@@ -150,31 +150,46 @@ def prepare_shards(texts: Iterable[str], tokenizer, output_dir: str,
                    max_tokens: int, val_tokens: int = 1_000_000,
                    shard_tokens: int = 10_000_000,
                    source: str = DATASET_NAME,
-                   tokenizer_path: Optional[str] = None) -> dict:
+                   tokenizer_path: Optional[str] = None,
+                   skip_tokens: int = 0) -> dict:
     """Tokenize a document stream into capped uint16 shards.
 
     The first ``val_tokens`` tokens form the validation split; the
     stream stops once ``max_tokens`` total tokens are written, so a
     1B-token budget never downloads the full ~9.5B-token dataset.
-    Existing shards with a different budget or tokenizer fingerprint
-    are rejected instead of silently reused.
+    Existing shards with a different budget, skip, or tokenizer
+    fingerprint are rejected instead of silently reused.
+
+    ``skip_tokens`` supports continued pretraining: whole documents
+    are discarded until at least that many tokenized tokens (begin
+    token included, matching the phase-1 count) have been skipped,
+    so phase 2 starts on documents phase 1 never saw. Pass the
+    phase-1 run's actual ``train_tokens + val_tokens`` from its
+    metadata, not the nominal budget: phase 1 overshoots the budget
+    by up to one 1,000-document batch, and those overshoot documents
+    were trained on. The stream order and document filter must be
+    identical to phase 1 for the skip to land on the same boundary.
     """
     if max_tokens <= 0:
         raise ValueError('max_tokens must be positive (token budget cap)')
+    if skip_tokens < 0:
+        raise ValueError('skip_tokens must be non-negative')
     metadata_path = os.path.join(output_dir, 'metadata.json')
     fingerprint = tokenizer_fingerprint(tokenizer_path) if tokenizer_path else None
     if os.path.exists(metadata_path):
         with open(metadata_path, encoding='utf-8') as handle:
             existing = json.load(handle)
         if existing.get('max_tokens') == max_tokens \
+                and existing.get('skip_tokens', 0) == skip_tokens \
                 and existing.get('tokenizer_fingerprint') == fingerprint \
                 and existing.get('source') == source:
             return existing
         raise RuntimeError(
             f'{output_dir} already holds shards for '
             f"max_tokens={existing.get('max_tokens')} "
+            f"skip_tokens={existing.get('skip_tokens', 0)} "
             f"source={existing.get('source')}; delete the folder to "
-            'prepare a different budget or tokenizer.')
+            'prepare a different budget, skip, or tokenizer.')
     begin_id = tokenizer.token_to_id('<|begin_text|>')
     if begin_id != 0:
         raise RuntimeError('tokenizer must reserve <|begin_text|> at id 0')
@@ -182,14 +197,22 @@ def prepare_shards(texts: Iterable[str], tokenizer, output_dir: str,
     val_writer = _ShardWriter(output_dir, 'val', shard_tokens)
     train_writer = _ShardWriter(output_dir, 'train', shard_tokens)
     documents = 0
+    skipped_documents = 0
+    skipped_tokens = 0
     batch: List[str] = []
 
     def flush_batch() -> None:
-        nonlocal documents
+        nonlocal documents, skipped_documents, skipped_tokens
         if not batch:
             return
         for encoding in tokenizer.encode_batch(batch):
             ids = [begin_id] + encoding.ids
+            if skipped_tokens < skip_tokens:
+                # Whole-document discard: a document that starts
+                # before the skip boundary belongs to phase 1.
+                skipped_tokens += len(ids)
+                skipped_documents += 1
+                continue
             writer = val_writer if val_writer.total_tokens < val_tokens \
                 else train_writer
             writer.add(ids)
@@ -203,11 +226,19 @@ def prepare_shards(texts: Iterable[str], tokenizer, output_dir: str,
             if val_writer.total_tokens + train_writer.total_tokens >= max_tokens:
                 break
     flush_batch()
+    if skipped_tokens < skip_tokens:
+        raise RuntimeError(
+            f'stream ended after skipping {skipped_tokens:,} tokens, '
+            f'before reaching skip_tokens={skip_tokens:,}; the '
+            'dataset stream is shorter than the phase-1 run consumed.')
     val_writer.close()
     train_writer.close()
     metadata = {
         'source': source,
         'max_tokens': max_tokens,
+        'skip_tokens': skip_tokens,
+        'skipped_tokens': skipped_tokens,
+        'skipped_documents': skipped_documents,
         'val_tokens_requested': val_tokens,
         'train_tokens': train_writer.total_tokens,
         'val_tokens': val_writer.total_tokens,

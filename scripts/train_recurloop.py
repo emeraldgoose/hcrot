@@ -14,6 +14,21 @@ Data preparation streams eliceai/korean-fineweb-edu-demo and stops
 at --token-budget; rerunning with the same budget reuses the shards,
 and training resumes from latest.pt in --output-dir.
 
+Continued pretraining (--continued) adds a second phase on fresh
+tokens: prepare shards with --skip-tokens set to phase 1's actual
+train+val token count so no document repeats, then initialize
+from the phase-1 checkpoint with an LR restart:
+
+    torchrun --nproc_per_node=2 scripts/train_recurloop.py \
+        --continued --skip-tokens 1000367196 \
+        --token-budget 1001000000 --max-steps 30518 \
+        --reuse-tokenizer /kaggle/input/.../tokenizer-recurloop.json \
+        --data-dir /kaggle/working/data/elice-ko-phase2 \
+        --init-checkpoint /kaggle/input/.../latest.pt \
+        --output-dir /kaggle/working/checkpoints/recurloop-ko-phase2 \
+        --batch-size 8 --grad-accum 4 --core-iterations 4 \
+        --no-gradient-checkpointing
+
 SFT (--sft) fine-tunes a pretrained checkpoint on the full
 KULLM-v2 dataset for one epoch with assistant-only loss:
 
@@ -28,6 +43,7 @@ KULLM-v2 dataset for one epoch with assistant-only loss:
 import argparse
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
@@ -76,7 +92,26 @@ def main() -> None:
                              'lower values such as 4 trade depth '
                              'for speed; checkpoints do not resume '
                              'across T values)')
-    parser.add_argument('--lr', type=float, default=6e-4)
+    parser.add_argument('--lr', type=float, default=6e-4,
+                        help='phase-1 peak LR; continued pretraining '
+                             'restarts at a fraction of this')
+    parser.add_argument('--warmup-steps', type=int, default=500)
+    parser.add_argument('--continued', action='store_true',
+                        help='continued pretraining: initialize from '
+                             '--init-checkpoint (phase-1 latest.pt), '
+                             'restart LR, train on --skip-tokens '
+                             'shards; output dir must be separate '
+                             'from the phase-1 checkpoint dir')
+    parser.add_argument('--skip-tokens', type=int, default=0,
+                        help='discard this many tokenized tokens '
+                             '(whole documents) before writing '
+                             'shards; for phase 2 pass phase 1 '
+                             'actual train+val tokens from its '
+                             'metadata.json, not the nominal budget')
+    parser.add_argument('--lr-restart-fraction', type=float,
+                        default=0.4,
+                        help='continued-pretraining LR peak as a '
+                             'fraction of --lr (0.3-0.5)')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--no-compile', action='store_true',
                         help='disable torch.compile')
@@ -164,17 +199,49 @@ def main() -> None:
                   resume=not args.no_resume)
         return
 
+    if args.continued and args.skip_tokens <= 0:
+        parser.error('--continued requires --skip-tokens > 0 so '
+                     'phase 2 cannot silently retrain phase-1 '
+                     'documents')
+    if args.continued and args.benchmark_steps > 0:
+        parser.error('--continued cannot combine with '
+                     '--benchmark-steps')
     tokenizer_path = args.reuse_tokenizer or args.tokenizer
     if not os.path.exists(tokenizer_path):
+        if args.continued or args.skip_tokens > 0:
+            parser.error(
+                f'tokenizer {tokenizer_path} not found; continued '
+                'pretraining must reuse the phase-1 tokenizer '
+                '(--reuse-tokenizer), never train a new one, or '
+                'the token stream and embeddings would not match '
+                'the checkpoint')
         print(f'training tokenizer on {args.tokenizer_docs:,} documents')
         train_tokenizer(stream_elice(max_docs=args.tokenizer_docs),
                         tokenizer_path, vocab_size=16384)
     tokenizer = load_tokenizer(tokenizer_path)
+    # Under torchrun every rank runs this script; if shards are
+    # not prepared yet, only rank 0 may write them or both ranks
+    # race on the same shard files. Other ranks wait for the
+    # metadata file, then prepare_shards returns it as a cache hit
+    # (and still validates budget/skip/tokenizer).
+    rank = int(os.environ.get('RANK', '0'))
+    metadata_path = os.path.join(args.data_dir, 'metadata.json')
+    if rank > 0 and not os.path.exists(metadata_path):
+        print(f'rank {rank}: waiting for rank 0 to prepare shards')
+        deadline = time.time() + 4 * 3600
+        while not os.path.exists(metadata_path):
+            if time.time() > deadline:
+                parser.error(
+                    'timed out waiting for rank 0 shard preparation; '
+                    'run the data preparation cell first')
+            time.sleep(10)
     metadata = prepare_shards(
         stream_elice(), tokenizer, args.data_dir,
-        max_tokens=args.token_budget, tokenizer_path=tokenizer_path)
+        max_tokens=args.token_budget, tokenizer_path=tokenizer_path,
+        skip_tokens=args.skip_tokens)
     print(f"shards ready: train {metadata['train_tokens']:,} tokens, "
-          f"val {metadata['val_tokens']:,} tokens")
+          f"val {metadata['val_tokens']:,} tokens, "
+          f"skip_tokens={metadata.get('skip_tokens', 0):,}")
     if args.prepare_only:
         return
     model_config = RecurloopConfig(
@@ -186,7 +253,11 @@ def main() -> None:
         seq_len=args.seq_len, batch_size=args.batch_size,
         grad_accum=args.grad_accum,
         max_steps=args.benchmark_steps if benchmark else args.max_steps,
-        lr=args.lr, compile=not args.no_compile,
+        lr=args.lr, warmup_steps=args.warmup_steps,
+        continued=args.continued,
+        init_checkpoint=args.init_checkpoint if args.continued else '',
+        lr_restart_fraction=args.lr_restart_fraction,
+        compile=not args.no_compile,
         compile_mode=args.compile_mode,
         log_every=5 if benchmark else 50,
         eval_every=10 ** 9 if benchmark else 500,

@@ -71,6 +71,70 @@ class TestPrepareShards(unittest.TestCase):
                     iter(texts), FakeTokenizer(), directory,
                     max_tokens=9_000, source='test')
 
+    def test_skip_tokens_continues_without_repeating_documents(self):
+        # Each document carries a unique marker id so overlap
+        # between phases is directly checkable in the shards.
+        class MarkerTokenizer:
+            def token_to_id(self, token):
+                return 0 if token == '<|begin_text|>' else None
+
+            def get_vocab_size(self):
+                return 100_000
+
+            def encode_batch(self, batch):
+                return [FakeEncoding(
+                    [1000 + int(text[:4])] + [1] * 196)
+                    for text in batch]
+
+        texts = [f'{i:04d}' + 'x' * 196 for i in range(2500)]
+        with tempfile.TemporaryDirectory() as phase1_dir, \
+                tempfile.TemporaryDirectory() as phase2_dir:
+            phase1 = prepare_shards(
+                iter(texts), MarkerTokenizer(), phase1_dir,
+                max_tokens=4_000, val_tokens=1_000,
+                shard_tokens=2_000, source='test')
+            phase1_total = phase1['train_tokens'] + phase1['val_tokens']
+            phase2 = prepare_shards(
+                iter(texts), MarkerTokenizer(), phase2_dir,
+                max_tokens=4_000, val_tokens=1_000,
+                shard_tokens=2_000, source='test',
+                skip_tokens=phase1_total)
+            # Skipped exactly the phase-1 documents (whole-document
+            # discard lands on the same boundary), kept the rest.
+            self.assertEqual(phase2['skipped_documents'],
+                             phase1['documents'])
+            self.assertEqual(phase2['skipped_tokens'], phase1_total)
+            self.assertGreater(phase2['documents'], 0)
+            # No document id appears in both phases' shards.
+            def document_ids(directory):
+                ids = set()
+                for name in os.listdir(directory):
+                    if name.endswith('.bin'):
+                        tokens = np.fromfile(
+                            os.path.join(directory, name),
+                            dtype=np.uint16)
+                        ids.update(int(t) for t in np.unique(tokens)
+                                   if t >= 1000)
+                return ids
+            self.assertFalse(document_ids(phase1_dir)
+                             & document_ids(phase2_dir))
+            # Reuse guard: same skip reuses, phase-1 shards in the
+            # phase-2 folder (skip mismatch) are rejected, so old
+            # 1B shards can never be silently retrained.
+            again = prepare_shards(
+                iter(texts), MarkerTokenizer(), phase2_dir,
+                max_tokens=4_000, val_tokens=1_000,
+                shard_tokens=2_000, source='test',
+                skip_tokens=phase1_total)
+            self.assertEqual(again['train_tokens'],
+                             phase2['train_tokens'])
+            with self.assertRaises(RuntimeError):
+                prepare_shards(
+                    iter(texts), MarkerTokenizer(), phase1_dir,
+                    max_tokens=4_000, val_tokens=1_000,
+                    shard_tokens=2_000, source='test',
+                    skip_tokens=phase1_total)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -45,6 +45,15 @@ class TrainConfig:
     seed: int = 0
     smoke: bool = False
     benchmark: bool = False  # measure speed only; never checkpoint
+    # Continued pretraining (phase 2): initialize weights and
+    # optimizer from a finished phase-1 checkpoint, restart the LR
+    # schedule at a fraction of the original peak, and train on
+    # fresh shards (see prepare_shards skip_tokens). Explicit flag:
+    # a phase-1 checkpoint in output_dir must never be resumed
+    # silently under the phase-2 schedule, or vice versa.
+    continued: bool = False
+    init_checkpoint: str = ''
+    lr_restart_fraction: float = 0.4
     compile: bool = True          # torch.compile on CUDA
     compile_mode: str = 'default'  # or 'reduce-overhead' (CUDA graphs)
     log_every: int = 50
@@ -55,15 +64,38 @@ class TrainConfig:
 
 def config_fingerprint(model_config: RecurloopConfig,
                        train_config: TrainConfig) -> str:
-    """Hash of everything that changes the math or the data order."""
+    """Hash of everything that changes the math or the data order.
+
+    The continued-pretraining fields enter the payload only when
+    set, so a phase-1 checkpoint keeps the fingerprint it was
+    saved with and phase 2 can verify it explicitly before
+    initializing from it. Phase-2 checkpoints get a different
+    fingerprint, so neither phase can resume the other's
+    checkpoint by accident.
+    """
     payload = {
         'model': model_config.to_dict(),
         'seq_len': train_config.seq_len,
         'batch_size': train_config.batch_size,
         'grad_accum': train_config.grad_accum,
     }
+    if train_config.continued:
+        payload['continued'] = True
+        payload['lr_restart_fraction'] = train_config.lr_restart_fraction
+        # data_dir is deliberately excluded: the same phase-2
+        # shards may be mounted under /kaggle/input in one session
+        # and prepared under /kaggle/working in another.
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def phase1_fingerprint(model_config: RecurloopConfig,
+                       train_config: TrainConfig) -> str:
+    """Fingerprint a finished phase-1 checkpoint must carry."""
+    from dataclasses import replace
+
+    return config_fingerprint(
+        model_config, replace(train_config, continued=False))
 
 
 def session_tokens_per_second(step: int, start_step: int,
@@ -79,27 +111,53 @@ def session_tokens_per_second(step: int, start_step: int,
     return session_tokens / max(elapsed_seconds, 1e-9)
 
 
+def lr_peak(config: TrainConfig) -> float:
+    """Schedule peak: the restart fraction applies in phase 2 only.
+
+    ``config.lr`` always records the original phase-1 peak, so the
+    fraction is unambiguous in saved configs and logs.
+    """
+    if config.continued:
+        return config.lr * config.lr_restart_fraction
+    return config.lr
+
+
 def lr_at_step(step: int, config: TrainConfig) -> float:
+    """Warmup then cosine anneal over ``max_steps`` local steps.
+
+    In continued pretraining ``step`` counts phase-2 steps from 0
+    and ``max_steps`` is the added-step horizon, so the schedule
+    re-warms to the restart peak and anneals to
+    ``min_lr_ratio`` of that peak by the end of phase 2.
+    """
+    peak = lr_peak(config)
     if step < config.warmup_steps:
-        return config.lr * (step + 1) / max(1, config.warmup_steps)
+        return peak * (step + 1) / max(1, config.warmup_steps)
     progress = (step - config.warmup_steps) / max(
         1, config.max_steps - config.warmup_steps)
     progress = min(1.0, progress)
     cosine = 0.5 * (1 + math.cos(math.pi * progress))
-    return config.lr * (config.min_lr_ratio
-                        + (1 - config.min_lr_ratio) * cosine)
+    return peak * (config.min_lr_ratio
+                   + (1 - config.min_lr_ratio) * cosine)
 
 
 def save_checkpoint(path: str, model, optimizer, step: int,
                     blocks_consumed: int, fingerprint: str,
                     model_config: RecurloopConfig,
-                    train_config: TrainConfig, history: dict) -> None:
-    """Atomic checkpoint write (temp file + replace)."""
+                    train_config: TrainConfig, history: dict,
+                    base_step: int = 0) -> None:
+    """Atomic checkpoint write (temp file + replace).
+
+    ``step`` counts steps of the current phase; ``base_step`` is
+    the step the phase started from (phase-1 length in continued
+    pretraining), so total trained steps are ``base_step + step``.
+    """
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     state = {
         'model': model.state_dict(),
         'optimizer': optimizer.state_dict(),
         'step': step,
+        'base_step': base_step,
         'blocks_consumed': blocks_consumed,
         'fingerprint': fingerprint,
         'model_config': model_config.to_dict(),
@@ -119,7 +177,47 @@ def load_checkpoint(path: str, model, optimizer,
             f'checkpoint fingerprint {state.get("fingerprint")} does not '
             f'match current config {fingerprint}; refusing to resume '
             'into a different architecture or data order. Delete or '
-            'move the checkpoint to start fresh.')
+            'move the checkpoint to start fresh. For continued '
+            'pretraining, do not copy the phase-1 checkpoint into '
+            'the phase-2 output dir; pass it as --init-checkpoint '
+            'with --continued instead.')
+    model.load_state_dict(state['model'])
+    if optimizer is not None:
+        optimizer.load_state_dict(state['optimizer'])
+    return state
+
+
+def load_init_checkpoint(path: str, model, optimizer,
+                         model_config: RecurloopConfig,
+                         train_config: TrainConfig) -> dict:
+    """Initialize continued pretraining from a phase-1 checkpoint.
+
+    Weights and optimizer moments carry over (the LR schedule
+    overrides the optimizer's stored LR every step); step and
+    data position restart at 0 for the fresh phase-2 shards. The
+    checkpoint must carry the phase-1 fingerprint for this exact
+    architecture/batch configuration, so a checkpoint from a
+    different run cannot slip in silently.
+    """
+    if not os.path.exists(path):
+        raise RuntimeError(
+            f'continued pretraining needs a phase-1 checkpoint at '
+            f'{path}; attach the phase-1 output as a Kaggle Dataset '
+            'input and point --init-checkpoint at its latest.pt.')
+    state = torch.load(path, map_location='cpu', weights_only=False)
+    expected = phase1_fingerprint(model_config, train_config)
+    if state.get('fingerprint') != expected:
+        raise RuntimeError(
+            f'init checkpoint fingerprint {state.get("fingerprint")} '
+            f'does not match the phase-1 config {expected}; refusing '
+            'to continue from a different architecture or batch '
+            'configuration.')
+    if state.get('base_step', 0):
+        raise RuntimeError(
+            'init checkpoint is itself a continued-pretraining '
+            f"checkpoint (base_step={state['base_step']}); resume it "
+            'from the phase-2 output dir instead of initializing '
+            'another phase from it.')
     model.load_state_dict(state['model'])
     if optimizer is not None:
         optimizer.load_state_dict(state['optimizer'])
@@ -227,6 +325,20 @@ def require_cuda_for_distributed(world_size: int) -> None:
 def train(model_config: RecurloopConfig, train_config: TrainConfig,
           resume: bool = True, log=print) -> dict:
     """Run pretraining; returns the final history dict."""
+    if train_config.continued:
+        if not 0.3 <= train_config.lr_restart_fraction <= 0.5:
+            raise ValueError(
+                'lr_restart_fraction must be within [0.3, 0.5] of '
+                f'the original peak, got '
+                f'{train_config.lr_restart_fraction}')
+        if train_config.benchmark:
+            raise ValueError(
+                'benchmark mode does not load the init checkpoint; '
+                'drop --continued for speed measurements')
+    elif train_config.init_checkpoint:
+        raise ValueError(
+            'init_checkpoint requires continued=True (--continued); '
+            'refusing to silently initialize from a checkpoint')
     torch.manual_seed(train_config.seed)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     world_size = int(os.environ.get('WORLD_SIZE', '1'))
@@ -278,19 +390,51 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
                                split='train')
     val_blocks = EpochBlocks(train_config.data_dir, train_config.seq_len,
                              split='val')
+    # Exactly-once guard: steps derived from a token budget can
+    # exceed the blocks actually in the shards (the budget counts
+    # validation tokens and shard tails are dropped), which would
+    # wrap into a second epoch and repeat blocks at the tail.
+    # Cap the horizon at the blocks available; the LR schedule
+    # anneals over the capped horizon, a negligible change.
+    blocks_per_step = (train_config.batch_size
+                       * train_config.grad_accum * world_size)
+    usable_steps = train_blocks.total_blocks // blocks_per_step
+    if not train_config.benchmark \
+            and train_config.max_steps > usable_steps:
+        log(f'max_steps {train_config.max_steps:,} exceeds the '
+            f'{usable_steps:,} steps of unseen blocks in '
+            f'{train_config.data_dir}; capping to avoid repeating '
+            'data at the tail')
+        train_config.max_steps = usable_steps
     # Each rank reads a disjoint slice of the epoch permutation by
     # offsetting its start; blocks_consumed tracks the global count.
     step = 0
+    base_step = 0
     history = {'train': [], 'val': []}
     checkpoint_path = latest_checkpoint(train_config.output_dir)
     if resume and checkpoint_path:
         state = load_checkpoint(checkpoint_path, raw_model, optimizer,
                                 fingerprint)
         step = int(state['step'])
+        base_step = int(state.get('base_step', 0))
         history = state.get('history', history)
         train_blocks.seek(int(state['blocks_consumed'])
                           + rank * train_config.batch_size)
-        log(f'resumed at step {step} from {checkpoint_path}')
+        log(f'resumed at step {step} (total {base_step + step}) '
+            f'from {checkpoint_path}')
+    elif train_config.continued:
+        state = load_init_checkpoint(
+            train_config.init_checkpoint, raw_model, optimizer,
+            model_config, train_config)
+        base_step = int(state['step'])
+        history = state.get('history', history)
+        train_blocks.seek(rank * train_config.batch_size)
+        log(f'continued pretraining from {train_config.init_checkpoint} '
+            f'at phase-1 step {base_step}; LR restarts at '
+            f'{lr_peak(train_config):.2e} '
+            f'({train_config.lr_restart_fraction:.0%} of '
+            f'{train_config.lr:.2e}) over {train_config.max_steps:,} '
+            'added steps')
     else:
         train_blocks.seek(rank * train_config.batch_size)
 
@@ -309,7 +453,9 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
         for group in optimizer.param_groups:
             group['lr'] = lr
         optimizer.zero_grad(set_to_none=True)
-        num_passes = passes_for_step(step)
+        # Pass schedule and initial-state seeds follow the global
+        # step so phase 2 does not replay phase 1's exact pattern.
+        num_passes = passes_for_step(base_step + step)
         loss_total = None
         try:
             for micro in range(train_config.grad_accum):
@@ -321,7 +467,8 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
                     (world_size - 1) * train_config.batch_size)
                 inputs_t = _to_device(inputs, device)
                 targets_t = _to_device(targets, device)
-                update = step * train_config.grad_accum + micro
+                update = (base_step + step) \
+                    * train_config.grad_accum + micro
                 initial_states = sample_initial_states(
                     raw_model, inputs_t, num_passes, update, rank)
                 # Only the final micro-step needs the DDP gradient
@@ -370,15 +517,17 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
             rate = session_tokens_per_second(
                 step, start_step, tokens_per_step, elapsed)
             log(f'step {step}/{train_config.max_steps} '
+                f'(total {base_step + step}) '
                 f'log ppl {loss_value:.4f} lr {lr:.2e} '
                 f'grad_norm {float(grad_norm):.3f} passes {num_passes} '
                 f'{rate:,.0f} tokens/s')
-            history['train'].append([step, loss_value])
+            history['train'].append([base_step + step, loss_value])
         if rank == 0 and step % train_config.eval_every == 0:
             val_loss = evaluate(raw_model, val_blocks,
                                 train_config.batch_size, device)
-            history['val'].append([step, val_loss])
-            log(f'step {step} val log ppl {val_loss:.4f}')
+            history['val'].append([base_step + step, val_loss])
+            log(f'step {step} (total {base_step + step}) '
+                f'val log ppl {val_loss:.4f}')
             model.train()
         if rank == 0 and not train_config.benchmark and (
                 step % train_config.save_every == 0
@@ -388,7 +537,8 @@ def train(model_config: RecurloopConfig, train_config: TrainConfig,
             save_checkpoint(
                 os.path.join(train_config.output_dir, 'latest.pt'),
                 raw_model, optimizer, step, blocks_consumed, fingerprint,
-                model_config, train_config, history)
+                model_config, train_config, history,
+                base_step=base_step)
             log(f'saved checkpoint at step {step}')
     if distributed:
         torch.distributed.destroy_process_group()

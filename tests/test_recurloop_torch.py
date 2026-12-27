@@ -239,6 +239,113 @@ class TestRecurloopTorchEquivalence(unittest.TestCase):
             self.assertFalse(
                 os.path.exists(os.path.join(output_dir, 'latest.pt')))
 
+    def test_lr_restart_schedule(self):
+        from torch_impl.train import TrainConfig, lr_at_step, lr_peak
+
+        phase1 = TrainConfig(lr=6e-4, warmup_steps=500,
+                             max_steps=30_518)
+        self.assertAlmostEqual(lr_peak(phase1), 6e-4)
+        self.assertAlmostEqual(lr_at_step(499, phase1), 6e-4)
+        self.assertAlmostEqual(lr_at_step(30_518, phase1), 6e-5)
+        phase2 = TrainConfig(lr=6e-4, warmup_steps=500,
+                             max_steps=30_518, continued=True,
+                             lr_restart_fraction=0.4)
+        # Re-warms to 40% of the original peak, anneals to 10% of
+        # the restart peak by the end of the added steps.
+        self.assertAlmostEqual(lr_peak(phase2), 2.4e-4)
+        self.assertAlmostEqual(lr_at_step(0, phase2), 2.4e-4 / 500)
+        self.assertAlmostEqual(lr_at_step(499, phase2), 2.4e-4)
+        self.assertAlmostEqual(lr_at_step(30_518, phase2), 2.4e-5)
+        self.assertLess(lr_at_step(15_000, phase2), 2.4e-4)
+
+    def test_continued_pretraining_init_and_resume(self):
+        from torch_impl.data import (
+            load_tokenizer, prepare_shards, train_tokenizer)
+        from torch_impl.model import RecurloopConfig
+        from torch_impl.train import (
+            TrainConfig, config_fingerprint, train)
+
+        texts = [
+            '한국의 수도는 서울이며 한강이 도시를 가로질러 흐른다. ',
+            '고양이는 작은 포유동물로 날카로운 발톱을 가지고 있다. ',
+            '물은 섭씨 백 도에서 끓고 영 도에서 언다. ',
+        ] * 200
+        with tempfile.TemporaryDirectory() as directory:
+            tokenizer_path = os.path.join(directory, 'tokenizer.json')
+            train_tokenizer(iter(texts), tokenizer_path, vocab_size=1024)
+            tokenizer = load_tokenizer(tokenizer_path)
+            data_dir = os.path.join(directory, 'data')
+            prepare_shards(iter(texts), tokenizer, data_dir,
+                           max_tokens=200_000, val_tokens=5_000,
+                           shard_tokens=50_000, source='test',
+                           tokenizer_path=tokenizer_path)
+            config = RecurloopConfig(
+                vocab_size=tokenizer.get_vocab_size(), embed_dim=32,
+                num_heads=4, prelude_layers=1, core_layers=1,
+                coda_layers=1, hidden_dim=64, core_iterations=2)
+
+            def make_config(output_dir, **overrides):
+                values = dict(
+                    data_dir=data_dir, output_dir=output_dir,
+                    seq_len=32, batch_size=2, grad_accum=1,
+                    max_steps=4, warmup_steps=2, eval_every=2,
+                    save_every=2, compile=False, log_every=2)
+                values.update(overrides)
+                return TrainConfig(**values)
+
+            phase1_dir = os.path.join(directory, 'phase1')
+            train(config, make_config(phase1_dir), resume=False,
+                  log=lambda *a: None)
+            init = os.path.join(phase1_dir, 'latest.pt')
+
+            phase2_dir = os.path.join(directory, 'phase2')
+            phase2 = make_config(
+                phase2_dir, continued=True, init_checkpoint=init,
+                lr_restart_fraction=0.4)
+            # Phase fingerprints differ: neither phase can resume
+            # the other's checkpoint silently.
+            self.assertNotEqual(
+                config_fingerprint(config, make_config(phase1_dir)),
+                config_fingerprint(config, phase2))
+            history = train(config, phase2, resume=True,
+                            log=lambda *a: None)
+            state = torch.load(os.path.join(phase2_dir, 'latest.pt'),
+                               map_location='cpu', weights_only=False)
+            self.assertEqual(state['base_step'], 4)
+            self.assertEqual(state['step'], 4)
+            # History steps are global (phase-1 steps carried over).
+            self.assertEqual(history['val'][-1][0], 8)
+
+            # Resume within phase 2 continues local step counting.
+            train(config, make_config(
+                phase2_dir, max_steps=6, continued=True,
+                init_checkpoint=init), resume=True,
+                log=lambda *a: None)
+            state = torch.load(os.path.join(phase2_dir, 'latest.pt'),
+                               map_location='cpu', weights_only=False)
+            self.assertEqual((state['base_step'], state['step']), (4, 6))
+
+            # A phase-1 checkpoint copied into the phase-2 output
+            # dir is refused, not resumed under the restart LR.
+            bad_dir = os.path.join(directory, 'bad')
+            os.makedirs(bad_dir)
+            import shutil
+            shutil.copy(init, os.path.join(bad_dir, 'latest.pt'))
+            with self.assertRaisesRegex(RuntimeError, 'init-checkpoint'):
+                train(config, make_config(
+                    bad_dir, continued=True, init_checkpoint=init),
+                    resume=True, log=lambda *a: None)
+
+            # Wrong restart fraction and missing flag are refused.
+            with self.assertRaises(ValueError):
+                train(config, make_config(
+                    phase2_dir, continued=True, init_checkpoint=init,
+                    lr_restart_fraction=0.9), log=lambda *a: None)
+            with self.assertRaises(ValueError):
+                train(config, make_config(
+                    phase2_dir, init_checkpoint=init),
+                    log=lambda *a: None)
+
 
 if __name__ == '__main__':
     unittest.main()
