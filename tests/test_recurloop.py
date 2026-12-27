@@ -243,6 +243,31 @@ class TestRecurloopModel(RecurloopTestCase):
             rng=np.random.default_rng(0))
         self.assertEqual(sampled.shape, (1, 6))
 
+    def test_generate_repetition_penalty(self):
+        model = self.small_model()
+        tokens = self.rng.integers(0, 40, (1, 4))
+        # Penalty 1.0 is exactly the previous behavior.
+        plain = model.generate(
+            tokens, max_new_tokens=4, temperature=0.8, top_p=0.9,
+            rng=np.random.default_rng(0))
+        disabled = model.generate(
+            tokens, max_new_tokens=4, temperature=0.8, top_p=0.9,
+            repetition_penalty=1.0, rng=np.random.default_rng(0))
+        self.assertTrue(np.array_equal(plain, disabled))
+        # A large penalty suppresses already-seen tokens, so greedy
+        # decoding picks different tokens than without it.
+        greedy = model.generate(
+            tokens, max_new_tokens=4, rng=np.random.default_rng(0))
+        penalized = model.generate(
+            tokens, max_new_tokens=4, repetition_penalty=100.0,
+            rng=np.random.default_rng(0))
+        self.assertFalse(np.array_equal(greedy, penalized))
+        seen = set(tokens[0].tolist())
+        self.assertTrue(seen.isdisjoint(penalized[0, 4:].tolist()))
+        with self.assertRaises(ValueError):
+            model.generate(tokens, max_new_tokens=1,
+                           repetition_penalty=0.0)
+
     def test_pass_schedule(self):
         self.assertEqual([layers.passes_for_step(i) for i in range(9)],
                          [2, 2, 2, 2, 2, 2, 2, 3, 2])

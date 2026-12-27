@@ -1521,6 +1521,7 @@ class Recurloop(Module):
                  num_passes: int = 2,
                  temperature: float = 0.0,
                  top_p: float = 1.0,
+                 repetition_penalty: float = 1.0,
                  eos_token_id: Optional[int] = None,
                  rng: Optional[_host_np.random.Generator] = None):
         """Generate by full recompute over the growing prefix.
@@ -1530,8 +1531,12 @@ class Recurloop(Module):
         in the previous pass. Core initial states are sampled once
         for the prompt and extended by one column per generated
         token, keeping earlier positions fixed. ``temperature=0``
-        is greedy decoding.
+        is greedy decoding. ``repetition_penalty`` above 1 applies
+        the CTRL penalty to tokens already in each sequence;
+        1.0 (the default) disables it.
         """
+        if repetition_penalty <= 0:
+            raise ValueError('repetition_penalty must be positive')
         was_training = self.training
         self.eval()
         try:
@@ -1548,6 +1553,18 @@ class Recurloop(Module):
                 logits = _host_np.asarray(
                     self(tokens, num_passes=num_passes,
                          initial_states=initial_states))[:, -1, :]
+                if repetition_penalty != 1.0:
+                    # CTRL penalty, host-side so both backends share
+                    # it: divide positive logits of seen tokens by
+                    # the penalty, multiply negative ones.
+                    logits = logits.astype(_host_np.float64, copy=True)
+                    for row in range(tokens.shape[0]):
+                        seen = _host_np.unique(tokens[row])
+                        values = logits[row, seen]
+                        logits[row, seen] = _host_np.where(
+                            values > 0,
+                            values / repetition_penalty,
+                            values * repetition_penalty)
                 if temperature <= 0:
                     next_token = _host_np.argmax(logits, axis=-1, keepdims=True)
                 else:
