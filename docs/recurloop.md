@@ -166,7 +166,7 @@ SFT 결과(2026-12-27)는 best val log ppl 2.4975, 채팅 평가 약 1/12였습�
 
 추가 1B 토큰을 학습해 합계 2B(약 20.7 tokens/parameter, Chinchilla 적정 수준)로 만드는 경로입니다. 실행은 같은 `notebooks/recurloop-kaggle.ipynb`이며 기본값이 phase 2로 바뀌어 있습니다.
 
-- **데이터**: `prepare_shards(skip_tokens=...)`가 phase 1이 실제로 소비한 토큰 수(train 999,366,636 + val 1,000,560 = 1,000,367,196)만큼 문서 단위로 건너뛴 뒤 새 문서로 train 1B + val 1M 샤드를 씁니다. 명목 예산 1B만 건너뛰면 phase 1이 배치 단위로 초과 소비한 약 367k 토큰이 반복됩니다. metadata에 `skip_tokens`가 기록되고, skip이 다른 샤드(phase 1 샤드 포함)는 재사용이 거부됩니다. 노트북 캐시 감지도 skip이 일치하는 phase 2 캐시만 데이터로 씁니다. 스트림 순서와 문서 필터가 phase 1과 같아야 경계가 맞습니다.
+- **데이터**: `prepare_shards(skip_tokens=...)`가 phase 1이 실제로 소비한 토큰 수(train 999,366,636 + val 1,000,560 = 1,000,367,196)만큼 문서 단위로 건너뛴 뒤 새 문서로 train 1B + val 1M 샤드를 씁니다. 명목 예산 1B만 건너뛰면 phase 1이 배치 단위로 초과 소비한 약 367k 토큰이 반복됩니다. metadata에 `skip_tokens`가 기록되고, skip이 다른 샤드(phase 1 샤드 포함)는 재사용이 거부됩니다. 노트북 캐시 감지도 skip이 일치하는 phase 2 캐시만 데이터로 씁니다. phase 1 샤드·metadata를 Dataset으로 저장하지 않았어도 됩니다. metadata가 없으면 경고만 출력하고 로그로 검증된 `SKIP_TOKENS` 값을 그대로 쓰며, smoke 테스트의 작은 metadata는 무시합니다. 약 1B 규모의 phase 1 metadata가 있을 때만 총합 일치를 assert로 검증합니다. 스트림 순서와 문서 필터가 phase 1과 같아야 경계가 맞습니다.
 - **토크나이저**: phase 1 것을 재사용해야 하며, 없으면 오류로 멈춥니다(새로 학습하면 토큰 스트림과 임베딩이 어긋납니다).
 - **초기화**: `--continued --init-checkpoint`로 phase 1 `latest.pt`에서 가중치와 optimizer를 가져옵니다. phase 1 fingerprint와 정확히 일치해야 하고, phase 2 체크포인트는 fingerprint가 달라 서로 재개할 수 없습니다. 출력 폴더는 phase 2 전용(`recurloop-ko-phase2`)으로 분리합니다.
 - **LR 재시작**: 원래 peak $6 \times 10^{-4}$의 40%인 $2.4 \times 10^{-4}$로 warmup 500스텝 후 추가 30,518스텝 동안 cosine으로 $2.4 \times 10^{-5}$까지 내립니다. `--lr-restart-fraction`은 0.3–0.5 범위만 허용합니다.
