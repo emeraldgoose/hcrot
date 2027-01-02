@@ -141,6 +141,31 @@ class TestSFTLossAndTraining(unittest.TestCase):
             self.assertTrue(np.isfinite(history['best_val']))
             # 64 train examples / batch 4 = 16 steps, one epoch.
             self.assertEqual(sft_config.max_steps, 16)
+            # Resuming the finished run must fail loudly instead
+            # of training nothing and reusing the old weights.
+            with self.assertRaises(RuntimeError):
+                train_sft(config, sft_config, examples=examples,
+                          log=lambda *args: None)
+
+    def test_fingerprint_distinguishes_init_phase(self):
+        from torch_impl.sft import SFTConfig, sft_fingerprint
+        _, config = self._tiny_model()
+        phase1 = SFTConfig(
+            init_checkpoint='/kaggle/input/x/checkpoints/'
+                            'recurloop-ko/latest.pt', max_steps=16)
+        phase2 = SFTConfig(
+            init_checkpoint='/kaggle/working/checkpoints/'
+                            'recurloop-ko-phase2/latest.pt',
+            max_steps=16)
+        phase2_dataset = SFTConfig(
+            init_checkpoint='/kaggle/input/y/checkpoints/'
+                            'recurloop-ko-phase2/latest.pt',
+            max_steps=16)
+        self.assertNotEqual(sft_fingerprint(config, phase1),
+                            sft_fingerprint(config, phase2))
+        # Same phase from a different session path still resumes.
+        self.assertEqual(sft_fingerprint(config, phase2),
+                         sft_fingerprint(config, phase2_dataset))
 
 
 if __name__ == '__main__':

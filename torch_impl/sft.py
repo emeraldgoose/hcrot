@@ -188,10 +188,26 @@ def compute_sft_loss(model, inputs, targets, weights, num_passes: int,
     return torch.stack(losses).mean()
 
 
+def init_phase_tag(init_checkpoint: str) -> str:
+    """Which pretraining phase an init checkpoint path belongs to.
+
+    The full path changes between Kaggle sessions (working dir vs
+    attached Dataset), but the phase marker in the directory name
+    does not, so the tag is stable enough for the fingerprint.
+    """
+    if 'phase2' in init_checkpoint:
+        return 'phase2'
+    return 'phase1' if init_checkpoint else ''
+
+
 def sft_fingerprint(model_config: RecurloopConfig,
                     config: SFTConfig) -> str:
     payload = {
         'stage': 'sft',
+        # An SFT run resumed from a checkpoint that was fine-tuned
+        # from phase-1 weights must not silently stand in for a
+        # fresh SFT from phase-2 weights (or vice versa).
+        'init_phase': init_phase_tag(config.init_checkpoint),
         'model': model_config.to_dict(),
         'dataset': config.dataset,
         'seq_len': config.seq_len,
@@ -323,6 +339,14 @@ def train_sft(model_config: RecurloopConfig, config: SFTConfig,
         step = int(state['step'])
         history = state.get('history', history)
         best_val = float(history.get('best_val', float('inf')))
+        if step >= config.max_steps:
+            raise RuntimeError(
+                f'SFT checkpoint {latest_path} is already complete '
+                f'at step {step}/{config.max_steps}; resuming it '
+                'would train nothing and silently reuse the old '
+                'weights. Delete or move sft-latest.pt (and '
+                'sft-best.pt) to start a fresh SFT, or skip the '
+                'training cell to evaluate the finished run.')
         log(f'resumed SFT at step {step} from {latest_path}')
     elif config.init_checkpoint:
         _load_pretrained(raw_model, config.init_checkpoint,
